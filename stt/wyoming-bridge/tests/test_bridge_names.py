@@ -22,10 +22,10 @@ sys.path.insert(0, str(HERE.parent))
 from wyoming.asr import Transcript  # noqa: E402
 from wyoming.audio import AudioChunk, AudioStart, AudioStop  # noqa: E402
 
-import bridge  # noqa: E402  (finds the shared names.py in shim/)
+import bridge  # noqa: E402  (finds the shared names.py in tars-realtime-shim)
 import names  # noqa: E402
 
-assert Path(names.__file__).resolve() == HERE.parents[2] / "shim" / "names.py"
+assert Path(names.__file__).resolve() == HERE.parents[2] / "tars-realtime-shim" / "names.py"
 
 HEARD = {
     "Hey Taris, turn on the kitchen lights.": "Hey TARS, turn on the kitchen lights.",

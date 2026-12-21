@@ -1,0 +1,16 @@
+{
+  "name": "shim-tars-name",
+  "sources": [
+    "projects/tars-realtime-shim/names.py",
+    "projects/tars-realtime-shim/pronounce.py",
+    "projects/tars-realtime-shim/transcribe_note.py"
+  ],
+  "test_cmd": "scripts/tests/mutation-guard/run.sh /bin/sh projects/tars-realtime-shim/tests/run-mutation.sh",
+  "timeout_s": 60,
+  "language": "python",
+  "exclude_lines": [
+    "log\\(",
+    "print\\("
+  ],
+  "notes": "Post-STT fix for the name TARS (2026-11-02). Parakeet has no hotword/prompt input, so names.fix_tars_name rewrites non-word spellings (Tarz, Tars, Tarrs) everywhere and real-word mishearings (Stars, Nars, Tors, Taras, Tsar, Tar's) only in addressed positions. tests/test_names.py uses real transcripts from the 2026-11-02 call records and the live TTS->Parakeet probe, plus real-word controls (stars at night, five stars, lists, press star). Same hermetic runner as shim-auth-route. 2026-11-02 (every route): names.py is the one shared rule; tests/test_transcribe_note.py covers the channel voice-note CLI (transcribe_note.py) with real Parakeet probe output; Taurus and the HA 16 kHz probe transcripts added; TARS_NAME_FIX kill switch. 2026-11-05: pronounce.py added (TTS-stage VAC->Vack, TARS->Tarz) with tests/test_pronounce.py, which also asserts the Pipeline actually posts the respelled text to the TTS backend."
+}

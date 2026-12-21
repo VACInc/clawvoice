@@ -84,7 +84,7 @@ class SpeakerConfig:
         titanet_default = str(model_dir / "speakerverification_en_titanet_large.nemo")
         users = frozenset(
             user.strip()
-            for user in env.get("ALLOWED_ENROLL_USERS", "alice").split(",")
+            for user in env.get("ALLOWED_ENROLL_USERS", "vito").split(",")
             if user.strip()
         )
         if not users:

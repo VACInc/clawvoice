@@ -9,8 +9,9 @@ after a greeting ("hey", "thanks"), or as the last word after a single comma
 ("Can you hear me, Tarz?"). "I love the stars." stays as is.
 
 This file is the one copy of the rule for every speech route: the realtime
-shims (Talk 8820, phone 8821) import it here, the HA Wyoming bridge ships
-a copy of this file, and channel voice notes run
+shims (Talk 8820, phone 8821) import it here, the HA Wyoming bridge on
+gpu-host ships a copy installed from this file (projects/realtime-voice/
+wyoming-http-bridge/install.sh), and channel voice notes run
 transcribe_note.py. Each route applies it exactly once, at its STT exit.
 fix_tars_name is idempotent, so a second pass changes nothing.
 

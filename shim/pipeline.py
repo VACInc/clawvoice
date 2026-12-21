@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
+from audio_hint import stt_hint, tts_hint
 from phone import numbers_to_words
 from pronounce import fix_pronunciation
 
@@ -38,11 +39,11 @@ class BackendConfig:
     speed: float = _env_float("RTSHIM_SPEED", "1.15")
     cfg_weight: float = _env_float("RTSHIM_CFG_WEIGHT", "0.4")
     exaggeration: float = _env_float("RTSHIM_EXAGGERATION", "1.0")
-    # Qwen3.8 on a second GPU: survives the RMA-card crashes that take DeepSeek down.
+    # Qwen3.8 on the ai-server 3090s: survives the RMA-card crashes that take DeepSeek down.
     # Empty RTSHIM_LLM_FALLBACK_URL disables failover.
     llm_fallback_url: str = os.environ.get(
         "RTSHIM_LLM_FALLBACK_URL",
-        "",
+        "http://127.0.0.1:8006/v1/chat/completions",
     )
     llm_connect_timeout: float = _env_float("RTSHIM_LLM_CONNECT_TIMEOUT", "3.0")
     llm_first_byte_timeout: float = _env_float("RTSHIM_LLM_FIRST_BYTE_TIMEOUT", "8.0")
@@ -283,7 +284,8 @@ class Pipeline:
         form = aiohttp.FormData()
         form.add_field("model", model)
         form.add_field("file", wav, filename="audio.wav", content_type="audio/wav")
-        async with self.http.post(self.config.stt_url, data=form, timeout=30) as resp:
+        options = stt_hint(self.config.stt_url, sample_rate, model)
+        async with self.http.post(self.config.stt_url, data=form, timeout=30, **options) as resp:
             await raise_for_status_with_body(resp, "Parakeet STT")
             body = await resp.json()
         for key in ("text", "transcript", "transcription"):
@@ -417,7 +419,8 @@ class Pipeline:
             "stream": True,
         }
         stripper = WavPcmStripper()
-        async with self.http.post(self.config.tts_url, json=payload, timeout=None) as resp:
+        options = tts_hint(self.config.tts_url, self.config.voice, self.config.speed)
+        async with self.http.post(self.config.tts_url, json=payload, timeout=None, **options) as resp:
             await raise_for_status_with_body(resp, "Chatterbox TTS")
             async for chunk in resp.content.iter_chunked(4096):
                 for pcm in stripper.feed(chunk):

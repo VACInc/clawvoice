@@ -15,7 +15,8 @@ def install():
     import time
     import logging
     import uuid
-    from homeassistant.core import SupportsResponse
+    from homeassistant.const import EVENT_SERVICE_REMOVED
+    from homeassistant.core import SupportsResponse, callback
     from homeassistant.exceptions import HomeAssistantError, Unauthorized
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -40,13 +41,13 @@ def install():
         # most one accepted attempt per minute across all callers, even on error.
         admission["busy"] = True
         admission["until"] = now + 60
-        muted = hass.states.is_state("input_boolean.voice_consult_test_mode", "on")
+        muted = hass.states.is_state("input_boolean.tars_voice_consult_test_mode", "on")
         payload = {
             "message": ("[VOICE-CONSULT-TEST] " if muted else "[VOICE-CONSULT-ASYNC] ")
             + question.strip() + " (asked by voice)",
-            "name": "HA-Voice-Consult", "agentId": config.get("agent_id", "voice"),
+            "name": "HA-Voice-Consult", "agentId": "voice", "accountId": "tars",
             "thinking": "low", "deliver": not muted,
-            "channel": config.get("channel", "telegram"), "to": config["chat_id"],
+            "channel": "telegram", "to": "-1003826723328",
             "timeoutSeconds": 45,
         }
         idem = str(uuid.uuid4())
@@ -101,9 +102,28 @@ def install():
             if not accepted and not dispatched:
                 admission["busy"] = False
 
-    # Never also define a raw YAML rest_command with this name: it would bypass these checks.
-    hass.services.async_register("rest_command", "claw_voice_consult", consult,
-                                 supports_response=SupportsResponse.OPTIONAL)
+    # Preserve the existing ask_tars target. The YAML raw service MUST be gone.
+    @callback
+    def register(_event=None):
+        hass.services.async_register("rest_command", "tars_voice_consult", consult,
+                                     supports_response=SupportsResponse.OPTIONAL)
+
+    # rest_command.reload removes every rest_command service, this one included.
+    @callback
+    def removed(data):
+        return data.get("domain") == "rest_command" and data.get("service") == "tars_voice_consult"
+
+    unwatch()
+    register()
+    hass.data["voiceconsult_unwatch"] = hass.bus.async_listen(
+        EVENT_SERVICE_REMOVED, register, event_filter=removed)
+
+
+@pyscript_compile
+def unwatch():
+    stop_watching = Function.hass.data.pop("voiceconsult_unwatch", None)
+    if stop_watching is not None:
+        stop_watching()
 
 
 @time_trigger("startup")
@@ -113,7 +133,8 @@ def start():
 
 @pyscript_compile
 def uninstall():
-    Function.hass.services.async_remove("rest_command", "claw_voice_consult")
+    unwatch()
+    Function.hass.services.async_remove("rest_command", "tars_voice_consult")
 
 
 @time_trigger("shutdown")
