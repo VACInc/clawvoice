@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Wyoming ASR server that forwards each utterance to an OpenAI-compatible
-/v1/audio/transcriptions HTTP endpoint (the Parakeet server).
+/v1/audio/transcriptions HTTP endpoint (the Parakeet server on ai-server).
 
 Why: HA's Wyoming STT path went tee -> AGX Orin Parakeet (0.3-0.45 s post-stop).
-The Parakeet HTTP service answers in ~0.08 s but only speaks HTTP.
+The ai-server Parakeet HTTP service answers in ~0.08 s but only speaks HTTP.
 This bridge lets the existing wyoming-tee keep its byte-for-byte relay and
 speaker-id side channel while the real transcription moves to the fast GPU.
 
 The transcript gets the shared "TARS" name fix (names.py, installed next to
-this file from shim/names.py) before HA sees it, so
+this file from projects/tars-realtime-shim/names.py) before HA sees it, so
 "Hey Tarz" reaches the conversation agent as "Hey TARS". TARS_NAME_FIX=0 in
 the unit environment turns it off.
 
@@ -32,9 +32,9 @@ from wyoming.event import Event
 from wyoming.info import AsrModel, AsrProgram, Attribution, Describe, Info
 from wyoming.server import AsyncEventHandler, AsyncServer
 
-# Deployed: names.py sits beside bridge.py. In the repo: the shared copy in shim/.
+# Deployed: names.py sits beside bridge.py. In the repo: the shared copy in tars-realtime-shim.
 _HERE = Path(__file__).resolve().parent
-for _dir in (_HERE, _HERE.parents[1] / "shim"):
+for _dir in (_HERE, _HERE.parents[1] / "tars-realtime-shim"):
     if (_dir / "names.py").is_file():
         sys.path.insert(0, str(_dir))
         break
@@ -49,7 +49,7 @@ def build_info(model_name: str) -> Info:
         asr=[
             AsrProgram(
                 name="parakeet-http",
-                description="Parakeet via OpenAI-compatible HTTP",
+                description="Parakeet via OpenAI-compatible HTTP (ai-server)",
                 attribution=attribution,
                 installed=True,
                 version="1.0",
@@ -102,9 +102,11 @@ class BridgeHandler(AsyncEventHandler):
             self.audio.extend(chunk.audio)
             return True
         if AudioStop.is_type(event.type):
-            text = await self._transcribe()
-            await self.write_event(Transcript(text=text).event())
-            self.audio = bytearray()
+            try:
+                text = await self._transcribe()
+                await self.write_event(Transcript(text=text).event())
+            finally:
+                self.audio.clear()
             return True
         return True
 
@@ -134,7 +136,10 @@ class BridgeHandler(AsyncEventHandler):
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("STT HTTP request failed: %r", err)
             return ""
-        heard = (data.get("text") or "").strip()
+        if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+            _LOGGER.error("STT response missing a text string")
+            return ""
+        heard = data["text"].strip()
         text = fix_tars_name(heard)
         _LOGGER.info("transcribed %.2fs audio in %.3fs: %r%s",
                      len(self.audio) / max(1, self.rate * self.width * self.channels),

@@ -17,6 +17,12 @@ import aiohttp
 from aiohttp import web
 
 import protocol as P
+from local_tools import (
+    HOME_ASSISTANT_TOOL_DEF,
+    LOCAL_TOOL_HOME_ASSISTANT,
+    HomeAssistantLocalClient,
+    build_runtime_system_addendum,
+)
 from names import fix_tars_name
 from phone import PCM_RATE, PHONE_RATE, PhoneDecoder, PhoneEncoder
 from pipeline import BackendConfig, Pipeline, SentenceSegmenter
@@ -341,6 +347,7 @@ class RealtimeSession:
         self.messages: list[dict[str, Any]] = []
         self.http = aiohttp.ClientSession()
         self.pipeline = Pipeline(self.http, BackendConfig())
+        self.ha_client = HomeAssistantLocalClient()
         self.active_task: asyncio.Task[None] | None = None
         self.active_response_id: str | None = None
         self.cancel_requested = False
@@ -604,16 +611,38 @@ class RealtimeSession:
             output = item.get("output")
             if not isinstance(output, str):
                 output = json.dumps(output, ensure_ascii=False)
-            self.messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
+            updated = False
+            for existing in reversed(self.messages):
+                if existing.get("role") == "tool" and existing.get("tool_call_id") == call_id:
+                    existing["content"] = output
+                    updated = True
+                    break
+            if not updated:
+                self.messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
         await self.send({"type": "conversation.item.created", "event_id": P.new_id("evt"), "item_id": item["id"], "item": item})
 
     def create_response_enabled(self) -> bool:
         return self.turn_detection.get("create_response") is not False
 
+    def effective_tools(self) -> list[dict[str, Any]]:
+        tools = list(self.tools)
+        if self.ha_client.is_available() and not any(
+            isinstance(t, dict) and t.get("name") == LOCAL_TOOL_HOME_ASSISTANT for t in tools
+        ):
+            tools.append(HOME_ASSISTANT_TOOL_DEF)
+        return tools
+
     def chat_messages(self) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
+        runtime_addendum = build_runtime_system_addendum(
+            ha_enabled=self.ha_client.is_available(),
+            has_external_tools=bool(self.tools),
+        )
         if self.instructions:
-            messages.append({"role": "system", "content": self.instructions})
+            system_text = f"{self.instructions}\n\n{runtime_addendum}"
+        else:
+            system_text = runtime_addendum
+        messages.append({"role": "system", "content": system_text})
         messages.extend(self.messages)
         return messages
 
@@ -835,28 +864,72 @@ class RealtimeSession:
         try:
             await self.send(P.response_created(response_id))
             tts_task = asyncio.create_task(tts_worker())
-            chat_iter = self.pipeline.stream_chat(self.chat_messages(), tools=self.tools).__aiter__()
-            while True:
-                chunk = await next_chat_chunk(chat_iter)
-                if chunk is None:
-                    break
-                if self.cancel_requested:
-                    raise asyncio.CancelledError()
-                if chunk["type"] == "content":
-                    text = chunk["text"]
-                    if not assistant_item_added:
-                        assistant_item_added = True
-                        await self.send(P.output_item_added(response_id, assistant_item))
-                    transcript_parts.append(text)
-                    await self.send(P.assistant_transcript_delta(response_id, assistant_item_id, text))
-                    for sentence in segmenter.feed(text):
-                        await tts_queue.put(sentence)
-                elif chunk["type"] == "tool_calls":
-                    for action, state, delta in tool_calls.update(chunk["tool_calls"]):
-                        if action == "added":
-                            await self.send(P.output_item_added(response_id, state.item()))
-                        elif action == "delta":
-                            await self.send(P.function_args_delta(response_id, state.item(), delta))
+            max_local_rounds = 2
+            finalized_external: list[ToolCallState] = []
+
+            for local_round in range(max_local_rounds + 1):
+                round_tools = ToolCallAccumulator()
+                round_text_parts: list[str] = []
+                chat_iter = self.pipeline.stream_chat(
+                    self.chat_messages(),
+                    tools=self.effective_tools(),
+                ).__aiter__()
+                while True:
+                    chunk = await next_chat_chunk(chat_iter)
+                    if chunk is None:
+                        break
+                    if self.cancel_requested:
+                        raise asyncio.CancelledError()
+                    if chunk["type"] == "content":
+                        text = chunk["text"]
+                        if not assistant_item_added:
+                            assistant_item_added = True
+                            await self.send(P.output_item_added(response_id, assistant_item))
+                        transcript_parts.append(text)
+                        round_text_parts.append(text)
+                        await self.send(P.assistant_transcript_delta(response_id, assistant_item_id, text))
+                        for sentence in segmenter.feed(text):
+                            await tts_queue.put(sentence)
+                    elif chunk["type"] == "tool_calls":
+                        for action, state, delta in round_tools.update(chunk["tool_calls"]):
+                            if state.name == LOCAL_TOOL_HOME_ASSISTANT:
+                                continue
+                            if action == "added":
+                                await self.send(P.output_item_added(response_id, state.item()))
+                            elif action == "delta":
+                                await self.send(P.function_args_delta(response_id, state.item(), delta))
+
+                round_finalized = round_tools.finalize()
+                local_calls = [s for s in round_finalized if s.name == LOCAL_TOOL_HOME_ASSISTANT]
+                external_calls = [s for s in round_finalized if s.name != LOCAL_TOOL_HOME_ASSISTANT]
+
+                if local_calls and not external_calls and local_round < max_local_rounds:
+                    self.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": "".join(round_text_parts).strip(),
+                            "tool_calls": [state.chat_tool_call() for state in local_calls],
+                        }
+                    )
+                    for state in local_calls:
+                        try:
+                            parsed_args = json.loads(state.arguments or "{}")
+                        except json.JSONDecodeError:
+                            parsed_args = {}
+                        command = str(parsed_args.get("command") or "") if isinstance(parsed_args, dict) else ""
+                        result = await self.ha_client.execute(self.http, command)
+                        log(f"local_tool session={self.id} name={state.name} ok={result.get('ok')} blocked={bool(result.get('blocked'))}")
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": state.call_id or state.item_id,
+                                "content": json.dumps(result, ensure_ascii=False),
+                            }
+                        )
+                    continue
+
+                finalized_external = external_calls
+                break
 
             for sentence in segmenter.flush():
                 await tts_queue.put(sentence)
@@ -866,14 +939,13 @@ class RealtimeSession:
 
             transcript = "".join(transcript_parts).strip()
             assistant_item["content"][0]["transcript"] = transcript
-            finalized_tools = tool_calls.finalize()
-            if finalized_tools:
+            if finalized_external:
                 if transcript:
                     await self.send(P.audio_done(response_id, assistant_item_id))
                     await self.send(P.assistant_transcript_done(response_id, assistant_item_id, transcript))
                     await self.send(P.output_item_done(response_id, assistant_item))
                     output_items.append(assistant_item)
-                for state in finalized_tools:
+                for state in finalized_external:
                     item = state.item()
                     if not state.done:
                         await self.send(P.function_args_done(response_id, item))
@@ -884,7 +956,7 @@ class RealtimeSession:
                     {
                         "role": "assistant",
                         "content": transcript,
-                        "tool_calls": [state.chat_tool_call() for state in finalized_tools],
+                        "tool_calls": [state.chat_tool_call() for state in finalized_external],
                     }
                 )
             else:
@@ -970,7 +1042,7 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
 
 
 async def health(_: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "service": "clawvoice-shim"})
+    return web.json_response({"ok": True, "service": "tars-realtime-shim"})
 
 
 def build_app() -> web.Application:

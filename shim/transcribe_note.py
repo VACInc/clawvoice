@@ -5,7 +5,7 @@ OpenClaw runs this as the first audio entry in tools.media.models (type cli)
 for channel voice notes (Telegram, Signal, Discord attachments, Discord voice
 in stt-tts mode). It prints the transcript on stdout. Any failure exits
 non-zero so OpenClaw falls through to the next entry (OpenAI
-gpt-4o-transcribe). Inference runs on the GPU box, never here.
+gpt-4o-transcribe). Inference runs on gpu-host, never here.
 
 Usage: transcribe_note.py AUDIO_PATH
 Env:   TARS_STT_URL (default http://127.0.0.1:31411/v1/audio/transcriptions)

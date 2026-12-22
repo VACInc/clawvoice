@@ -180,7 +180,7 @@ class FakeHttpSession:
             return FakeResponse(
                 200,
                 json_value={
-                    "user_id": "alice",
+                    "user_id": "vito",
                     "confidence": 0.93,
                     "model": "fake",
                     "ms": 1.0,
@@ -254,7 +254,7 @@ async def test_webhook_retries_while_transcript_path_remains_unblocked(monkeypat
     assert fake_session.stamps[0] == fake_session.stamps[1]
     stamp = fake_session.stamps[-1]
     assert stamp["device_id"] == "test-satellite"
-    assert stamp["user_id"] == "alice"
+    assert stamp["user_id"] == "vito"
     assert stamp["confidence"] == pytest.approx(0.93)
     assert stamp["enforced"] is False
     assert stamp["ts"] == 1234.0
