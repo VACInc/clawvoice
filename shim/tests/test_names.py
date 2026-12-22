@@ -62,7 +62,7 @@ FIXED = {
     "Is that right, Tsar?": "Is that right, TARS?",
     "tarrs": "TARS",
     "Ask tarz about it.": "Ask TARS about it.",
-    # 2026-11-02 HA route probe: Chatterbox (two different voices) -> 16 kHz WAV
+    # 2026-11-02 HA route probe: Chatterbox (tars and eve voices) -> 16 kHz WAV
     # (what HA's Wyoming stream carries) -> Parakeet :31411
     "Hey, Tars, turn on the kitchen lights.": "Hey, TARS, turn on the kitchen lights.",
     "Tars, what's the weather to-morrow?": "TARS, what's the weather to-morrow?",

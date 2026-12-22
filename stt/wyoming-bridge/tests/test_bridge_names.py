@@ -22,10 +22,10 @@ sys.path.insert(0, str(HERE.parent))
 from wyoming.asr import Transcript  # noqa: E402
 from wyoming.audio import AudioChunk, AudioStart, AudioStop  # noqa: E402
 
-import bridge  # noqa: E402  (finds the shared names.py in shim/)
+import bridge  # noqa: E402  (finds the shared names.py in tars-realtime-shim)
 import names  # noqa: E402
 
-assert Path(names.__file__).resolve() == HERE.parents[2] / "shim" / "names.py"
+assert Path(names.__file__).resolve() == HERE.parents[2] / "tars-realtime-shim" / "names.py"
 
 HEARD = {
     "Hey Taris, turn on the kitchen lights.": "Hey TARS, turn on the kitchen lights.",
@@ -113,6 +113,32 @@ class BridgeNameFixTests(unittest.TestCase):
         for heard, want in HEARD.items():
             with self.subTest(heard=heard):
                 self.assertEqual(asyncio.run(run_turn(heard)), want)
+
+    def test_failed_delivery_resets_audio(self):
+        async def exercise():
+            handler = bridge.BridgeHandler(Reader(), Writer(), http_url="unused", model_name="fixture",
+                                           session=FakeSession("hello"), timeout=5)
+            handler.audio.extend(bytes(100))
+            handler.write_event = mock.AsyncMock(side_effect=OSError("closed"))
+            with self.assertRaises(OSError):
+                await handler.handle_event(AudioStop().event())
+            self.assertFalse(handler.audio)
+        asyncio.run(exercise())
+
+    def test_invalid_responses_are_logged_without_crashing_assist(self):
+        for data in ([], {}, {"text": 42}, {"text": None}):
+            with self.subTest(data=data), mock.patch.object(FakeResponse, "json", return_value=data):
+                with self.assertLogs(level="ERROR"):
+                    self.assertEqual(asyncio.run(run_turn("ignored")), "")
+        with mock.patch.object(FakeResponse, "json", side_effect=ValueError("invalid JSON")):
+            with self.assertLogs(level="ERROR"):
+                self.assertEqual(asyncio.run(run_turn("ignored")), "")
+
+    def test_elapsed_time_from_request_start(self):
+        with mock.patch.object(bridge.time, "perf_counter", side_effect=[7, 7.125]), \
+                self.assertLogs(level="INFO") as logs:
+            self.assertEqual(asyncio.run(run_turn("hello")), "hello")
+        self.assertIn("0.05s audio in 0.125s", logs.output[-1])
 
     def test_kill_switch(self):
         clean = {k: v for k, v in os.environ.items() if k not in ("TARS_NAME_FIX", "RTSHIM_NAME_FIX")}

@@ -89,7 +89,7 @@ def speaker_config(**overrides) -> SpeakerConfig:
         titanet_checkpoint_sha256="0" * 64,
         titanet_high_threshold=0.90,
         titanet_low_threshold=0.50,
-        allowed_enroll_users=frozenset({"alice"}),
+        allowed_enroll_users=frozenset({"vito"}),
         raw_sample_rate=16000,
         raw_channels=1,
         min_audio_ms=10,
