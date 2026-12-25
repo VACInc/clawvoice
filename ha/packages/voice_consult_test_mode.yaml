@@ -1,6 +1,8 @@
 # Keeps benchmark/E2E voice traffic out of your chat.
 # While on, rest_command.claw_voice_consult still reaches the agent but sends
 # deliver:false, so the answer is logged and never announced.
+# Probes: your voice-test-mode toggle script.
+# The auto-off also runs at every HA start on purpose, so a restart never leaves consults muted.
 input_boolean:
   voice_consult_test_mode:
     name: Voice Consult Test Mode
@@ -9,7 +11,7 @@ input_boolean:
 automation:
   - id: voice_consult_test_mode_auto_off
     alias: "Voice Consult Test Mode Auto-Off"
-    description: "Turns test mode off after 30 minutes so real voice consults never stay muted."
+    description: "Turns test mode off after 30 minutes and at every HA start, so real voice consults never stay muted."
     mode: restart
     triggers:
       - trigger: state

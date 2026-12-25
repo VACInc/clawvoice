@@ -1,0 +1,17 @@
+{
+  "type": "function",
+  "name": "home_assistant",
+  "description": "Control or inspect smart-home devices immediately via Home Assistant Assist (lights, switches, fans, thermostat, scenes, sensors, rooms). Do NOT use for unlocking doors, disarming alarms, opening garage doors, or destructive actions.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "Natural English Home Assistant command or state query, e.g. 'turn off the office lights', 'what lights are on', or 'set the thermostat to 69'."
+      }
+    },
+    "required": [
+      "command"
+    ]
+  }
+}

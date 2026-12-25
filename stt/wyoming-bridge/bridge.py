@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Wyoming ASR server that forwards each utterance to an OpenAI-compatible
-/v1/audio/transcriptions HTTP endpoint (the Parakeet server).
+/v1/audio/transcriptions HTTP endpoint (the Parakeet server on ai-server).
 
 Why: HA's Wyoming STT path went tee -> AGX Orin Parakeet (0.3-0.45 s post-stop).
-The Parakeet HTTP service answers in ~0.08 s but only speaks HTTP.
+The ai-server Parakeet HTTP service answers in ~0.08 s but only speaks HTTP.
 This bridge lets the existing wyoming-tee keep its byte-for-byte relay and
 speaker-id side channel while the real transcription moves to the fast GPU.
 
 The transcript gets the shared "TARS" name fix (names.py, installed next to
-this file from shim/names.py) before HA sees it, so
+this file from projects/tars-realtime-shim/names.py) before HA sees it, so
 "Hey Tarz" reaches the conversation agent as "Hey TARS". TARS_NAME_FIX=0 in
 the unit environment turns it off.
 
@@ -28,13 +28,14 @@ from pathlib import Path
 import aiohttp
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
+from wyoming.error import Error
 from wyoming.event import Event
 from wyoming.info import AsrModel, AsrProgram, Attribution, Describe, Info
 from wyoming.server import AsyncEventHandler, AsyncServer
 
-# Deployed: names.py sits beside bridge.py. In the repo: the shared copy in shim/.
+# Deployed: names.py sits beside bridge.py. In the repo: the shared copy in tars-realtime-shim.
 _HERE = Path(__file__).resolve().parent
-for _dir in (_HERE, _HERE.parents[1] / "shim"):
+for _dir in (_HERE, _HERE.parents[1] / "tars-realtime-shim"):
     if (_dir / "names.py").is_file():
         sys.path.insert(0, str(_dir))
         break
@@ -43,13 +44,17 @@ from names import fix_tars_name  # noqa: E402
 _LOGGER = logging.getLogger("wyoming_http_bridge")
 
 
+class SttError(Exception):
+    """The HTTP recognizer gave no usable answer."""
+
+
 def build_info(model_name: str) -> Info:
     attribution = Attribution(name="NVIDIA NeMo", url="https://huggingface.co/nvidia")
     return Info(
         asr=[
             AsrProgram(
                 name="parakeet-http",
-                description="Parakeet via OpenAI-compatible HTTP",
+                description="Parakeet via OpenAI-compatible HTTP (ai-server)",
                 attribution=attribution,
                 installed=True,
                 version="1.0",
@@ -102,9 +107,15 @@ class BridgeHandler(AsyncEventHandler):
             self.audio.extend(chunk.audio)
             return True
         if AudioStop.is_type(event.type):
-            text = await self._transcribe()
-            await self.write_event(Transcript(text=text).event())
-            self.audio = bytearray()
+            try:
+                reply = Transcript(text=await self._transcribe())
+            except SttError as err:
+                # An empty transcript would tell HA "heard nothing". Error shows as a failure.
+                _LOGGER.error("%s", err)
+                reply = Error(text="speech recognition is unavailable", code="stt-upstream-failed")
+            finally:
+                self.audio.clear()
+            await self.write_event(reply.event())
             return True
         return True
 
@@ -128,13 +139,15 @@ class BridgeHandler(AsyncEventHandler):
                                          timeout=aiohttp.ClientTimeout(total=self.timeout)) as resp:
                 if resp.status != 200:
                     body = (await resp.text())[:200]
-                    _LOGGER.error("STT HTTP %s: %s", resp.status, body)
-                    return ""
+                    raise SttError(f"STT HTTP {resp.status}: {body}")
                 data = await resp.json()
+        except SttError:
+            raise
         except Exception as err:  # noqa: BLE001
-            _LOGGER.error("STT HTTP request failed: %r", err)
-            return ""
-        heard = (data.get("text") or "").strip()
+            raise SttError(f"STT HTTP request failed: {err!r}") from err
+        if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+            raise SttError("STT response missing a text string")
+        heard = data["text"].strip()
         text = fix_tars_name(heard)
         _LOGGER.info("transcribed %.2fs audio in %.3fs: %r%s",
                      len(self.audio) / max(1, self.rate * self.width * self.channels),

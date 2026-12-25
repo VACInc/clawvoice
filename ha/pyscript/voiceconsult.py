@@ -15,7 +15,9 @@ def install():
     import time
     import logging
     import uuid
-    from homeassistant.core import SupportsResponse
+    from aiohttp import ClientConnectorError
+    from homeassistant.const import EVENT_SERVICE_REMOVED
+    from homeassistant.core import SupportsResponse, callback
     from homeassistant.exceptions import HomeAssistantError, Unauthorized
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -95,15 +97,38 @@ def install():
                     return {"status": 200, "content": result}
         except HomeAssistantError:
             raise
+        except ClientConnectorError:
+            # Refused, DNS or TLS setup: nothing was sent, so no run can exist.
+            dispatched = False
+            raise HomeAssistantError("Voice hook unreachable") from None
         except Exception:
             raise HomeAssistantError("Voice hook request failed") from None
         finally:
             if not accepted and not dispatched:
                 admission["busy"] = False
 
-    # Never also define a raw YAML rest_command with this name: it would bypass these checks.
-    hass.services.async_register("rest_command", "claw_voice_consult", consult,
-                                 supports_response=SupportsResponse.OPTIONAL)
+    # Preserve the existing ask_tars target. The YAML raw service MUST be gone.
+    @callback
+    def register(_event=None):
+        hass.services.async_register("rest_command", "claw_voice_consult", consult,
+                                     supports_response=SupportsResponse.OPTIONAL)
+
+    # rest_command.reload removes every rest_command service, this one included.
+    @callback
+    def removed(data):
+        return data.get("domain") == "rest_command" and data.get("service") == "claw_voice_consult"
+
+    unwatch()
+    register()
+    hass.data["voiceconsult_unwatch"] = hass.bus.async_listen(
+        EVENT_SERVICE_REMOVED, register, event_filter=removed)
+
+
+@pyscript_compile
+def unwatch():
+    stop_watching = Function.hass.data.pop("voiceconsult_unwatch", None)
+    if stop_watching is not None:
+        stop_watching()
 
 
 @time_trigger("startup")
@@ -113,6 +138,7 @@ def start():
 
 @pyscript_compile
 def uninstall():
+    unwatch()
     Function.hass.services.async_remove("rest_command", "claw_voice_consult")
 
 
