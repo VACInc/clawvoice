@@ -5,11 +5,26 @@ import numpy as np
 from .audio import DecodedAudio
 
 
+def load_vad(model_path: Path):
+    """Load the pinned Silero file on the CPU.
+
+    PyTorch 2.16 dropped TorchScript loading. There the ONNX export of the same
+    Silero release is used; it lies beside the .jit file under the same name.
+    """
+    import torch
+    if hasattr(torch.jit, 'load'):
+        return torch.jit.load(str(model_path), map_location='cpu').eval()
+    onnx_path = Path(model_path).with_suffix('.onnx')
+    if not onnx_path.is_file():
+        raise FileNotFoundError(f'Silero ONNX model missing at {onnx_path}')
+    from silero_vad.utils_vad import OnnxWrapper
+    return OnnxWrapper(str(onnx_path), force_onnx_cpu=True)
+
+
 class SpeechTrimmer:
     def __init__(self, model_path: Path):
-        import torch
         from silero_vad import get_speech_timestamps
-        self.model = torch.jit.load(str(model_path), map_location='cpu').eval()
+        self.model = load_vad(model_path)
         self.timestamps = get_speech_timestamps
         self.lock = threading.Lock()  # Silero owns recurrent state across chunks.
 

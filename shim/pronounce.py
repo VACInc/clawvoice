@@ -13,8 +13,8 @@ Only whole-word Title/UPPER forms change, so ordinary words ("vacuum",
 transcript rule: it runs at TTS request time and never reaches a client,
 a log, or the model.
 
-The shim imports this module directly; the HA TTS wrapper on the GPU box
-(your TTS wrapper) imports an installed copy beside it.
+The shim imports this module directly; the HA TTS wrapper on gpu-host
+(/opt/tars-voice/cb-openai/server.py) imports an installed copy beside it.
 TTS_PRONOUNCE_FIX=0 turns it off everywhere.
 """
 
