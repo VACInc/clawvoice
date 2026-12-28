@@ -60,6 +60,7 @@ class TeeConfig:
     capture_dir: Path
     shutdown_grace_seconds: float
     log_level: str
+    identity_clients: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "TeeConfig":
@@ -98,6 +99,7 @@ class TeeConfig:
                 env, "SHUTDOWN_GRACE_SECONDS", 10.0, minimum=0.1
             ),
             log_level=env.get("LOG_LEVEL", "INFO").upper(),
+            identity_clients=tuple(env.get("IDENTITY_CLIENTS", "").split()),
         )
         if not config.device_id or len(config.device_id) > 128:
             raise ValueError("DEVICE_ID must contain 1-128 characters")

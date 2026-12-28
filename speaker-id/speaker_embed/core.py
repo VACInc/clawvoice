@@ -16,6 +16,7 @@ from .store import EmbeddingStore, normalize
 
 _LOGGER = logging.getLogger(__name__)
 _SAFE_USER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+WINDOW_SECONDS = 1.2
 
 
 @dataclass(frozen=True)
@@ -105,10 +106,33 @@ class SpeakerEngine:
         if not np.isfinite(audio.samples).all():
             raise ValueError("audio contains non-finite samples")
 
-    def identify(self, audio: DecodedAudio, device_id: str) -> Dict[str, Any]:
+    def _lowest(self, parts, sample_rate: int, user: str) -> Optional[float]:
+        """Lowest score for `user` over parts of a turn; a second voice in it lowers it."""
+        centroid = normalize(self.store.centroids(self.primary.store_key)[user])
+        return min(
+            (
+                float(np.dot(normalize(self.primary.embed(part, sample_rate)), centroid))
+                for part in parts
+            ),
+            default=None,
+        )
+
+    @staticmethod
+    def _windows(audio: DecodedAudio):
+        size = int(WINDOW_SECONDS * audio.sample_rate)
+        last = audio.samples.size - size
+        starts = sorted({*range(0, last + 1, size // 2), last}) if last >= 0 else ()
+        return [audio.samples[start : start + size] for start in starts]
+
+    def identify(
+        self, audio: DecodedAudio, device_id: str, windows: bool = False
+    ) -> Dict[str, Any]:
         self._validate_audio(audio)
         original_ms = round(audio.seconds * 1000, 3)
+        pieces, unscored_ms = [], None
         if self.trimmer is not None:
+            if windows:
+                pieces, unscored_ms = self.trimmer.split(audio)
             audio = self.trimmer.trim(audio)
         started = time.perf_counter()
         embedding = self.primary.embed(audio.samples, audio.sample_rate)
@@ -118,6 +142,14 @@ class SpeakerEngine:
             self.thresholds,
         )
         result = decision.as_dict()
+        if windows and decision.candidate_user_id is not None:
+            user = decision.candidate_user_id
+            result["lowest_window"] = self._lowest(
+                self._windows(audio), audio.sample_rate, user
+            )
+            # Someone who adds two words is too short to fill a window.
+            result["lowest_piece"] = self._lowest(pieces, audio.sample_rate, user)
+            result["unscored_ms"] = unscored_ms
         result.update(
             {
                 "device_id": device_id,

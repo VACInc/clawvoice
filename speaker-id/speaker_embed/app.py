@@ -104,7 +104,10 @@ async def identify(request: web.Request) -> web.Response:
     try:
         audio = await _decode_request(request)
         result = await asyncio.to_thread(
-            request.app[ENGINE_KEY].identify, audio, device_id
+            request.app[ENGINE_KEY].identify,
+            audio,
+            device_id,
+            request.query.get("windows") == "1",
         )
     except (AudioError, ValueError) as exc:
         raise web.HTTPBadRequest(

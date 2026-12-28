@@ -5,6 +5,97 @@ replace the trusted ServiceCall.context, as it can in a pyscript decorator.
 """
 from custom_components.pyscript.function import Function
 
+# Give your test turns a conversation ID with this prefix. Home Assistant
+# makes its own IDs for people, so a real question never carries this prefix.
+TEST_PREFIX = "voicetest-"
+
+# A room speaker has no Home Assistant user, so its question passes only on VAC's voice.
+# Scores come from custom_components/voiceturn. How the numbers were measured:
+# "Speaker gate" in the tars repo, projects/realtime-voice/docs/ha-voice-current.md.
+VOICE = "vito"
+PERSON = "person.vito"
+MIN_SCORE = 0.60    # whole turn
+MIN_WINDOW = 0.50   # every 1.2 s of speech, so a second voice in the turn fails
+MIN_PIECE = 0.30    # every separate stretch of speech, for a guest who adds two words
+MIN_SPEECH_MS, MAX_SPEECH_MS = 1200, 60000
+MAX_AGE = 15        # seconds since the words were heard
+MAX_WAIT = 1.0      # seconds for a voice result that is still on its way
+WRONG_VOICE = ("other voice", "low score", "mixed voices")
+STRIKES, STRIKE_SECONDS = 3, 600
+GATE_LOG = "/share/voice/speakergate.jsonl"
+
+
+@pyscript_compile
+def gate_mode(value):
+    """off, watch or on. YAML reads a bare on as true; anything unexpected is off."""
+    if value is True:
+        return "on"
+    return value if value in ("on", "watch") else "off"
+
+
+@pyscript_compile
+def refusal(turn, voice, now, said, home, satellites):
+    """Why this spoken turn may not reach TARS, or None if every check holds."""
+    def within(key, low, high):
+        # A missing value, text, true, NaN or an impossible number is not a measurement.
+        value = voice.get(key)
+        return type(value) in (int, float) and low <= value <= high
+
+    if turn is None or turn.heard is None:
+        return "no spoken turn"
+    if now - turn.heard_at > MAX_AGE:
+        return "too old"
+    if not isinstance(said, str) or said.split() != turn.heard.split():
+        return "not the words heard"
+    if not isinstance(voice, dict):
+        return "no voice result"
+    if voice.get("user") != VOICE:
+        return "other voice"
+    if not within("speech_ms", MIN_SPEECH_MS, MAX_SPEECH_MS):
+        return "too little speech"
+    if not within("score", MIN_SCORE, 1):
+        return "low score"
+    if not within("lowest_window", MIN_WINDOW, 1) or not within("lowest_piece", MIN_PIECE, 1):
+        return "mixed voices"
+    # Someone quiet or far away can be written down without having been scored.
+    if not within("unscored_ms", 0, 0):
+        return "speech not checked"
+    if not home:
+        return "not home"
+    if turn.satellite is None or turn.satellite not in satellites:
+        return "speaker not listed"
+    return None
+
+
+@pyscript_compile
+def conversation(log):
+    """The user's latest words, and whether web results came after them."""
+    said, searched = None, False
+    for item in log.content if log is not None else ():
+        if item.role == "user":
+            said, searched = item.content, False
+        elif item.role == "tool_result" and item.tool_name == "web_search":
+            searched = True
+    return said, searched
+
+
+@pyscript_compile
+def message(question, spoken=None):
+    """What the voice agent reads: the question and how its chat post must look.
+
+    spoken is set for a room speaker: where it stands and the voice score.
+    """
+    question = " ".join(question.split())
+    quote = question if len(question) <= 200 else question[:199] + "\u2026"
+    return (f"[VOICE-CONSULT-ASYNC] The user asked this by voice: {question}\n\n"
+            "Your reply is posted in their chat, so it starts with this line, copied exactly:\n"
+            f'Voice question: "{quote}"\n'
+            'Then answer them directly as "you". This question is all there is: there are no records, '
+            "files or tools to check, so answer now from what you know and name anything that is missing."
+            + (f"\n\nAsked at the speaker {spoken['where']}. The voice matched VAC's with score "
+               f"{spoken['score']:.2f}, which is not proof of identity."
+               if spoken else ""))
+
 
 @pyscript_compile
 def install():
@@ -12,27 +103,124 @@ def install():
     # Stay inside compiled Python: Pyscript DEBUG logs interpreted call args.
     config = globals()["pyscript.app_config"]
     import asyncio
+    import json
+    import os
     import time
     import logging
     import uuid
-    from homeassistant.core import SupportsResponse
+    from aiohttp import ClientConnectorError
+    from homeassistant.components.conversation.chat_log import current_chat_log
+    from homeassistant.const import EVENT_SERVICE_REMOVED
+    from homeassistant.core import SupportsResponse, callback
     from homeassistant.exceptions import HomeAssistantError, Unauthorized
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
+    from homeassistant.helpers.chat_session import current_session
 
     # Keep admission state across pyscript reloads. No persisted credentials.
     admission = hass.data.setdefault("voiceconsult_admission", {"until": 0.0, "busy": False})
     session = async_get_clientsession(hass, verify_ssl=True)
+    mode = gate_mode(config.get("speaker_gate"))
+    satellites = config.get("speaker_satellites") or []
+    strikes = hass.data.setdefault("voiceconsult_strikes", {})
+
+    def write_log(entry):
+        path = config.get("speaker_log") or GATE_LOG
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as log:
+            log.write(json.dumps(entry) + "\n")
+
+    def struck_out(satellite, reason, now):
+        """Three wrong voices in ten minutes close that speaker for ten more."""
+        record = strikes.setdefault(satellite, {"times": [], "until": 0.0})
+        if now < record["until"]:
+            return True
+        if reason in WRONG_VOICE:
+            record["times"] = [t for t in record["times"] if now - t < STRIKE_SECONDS] + [now]
+            if len(record["times"]) >= STRIKES:
+                record.update(times=[], until=now + STRIKE_SECONDS)
+        return False
+
+    async def speaker_gate(chat, said):
+        """Decide one spoken turn. Returns (reason or None, details of the turn)."""
+        turns = hass.data.get("voiceturn") or {}
+        turn = turns.get(chat.conversation_id) if chat is not None else None
+        voice = None
+        if turn is not None and turn.used:
+            reason = "already asked"
+        else:
+            if turn is not None:
+                # Taken before any wait: one turn, one question.
+                turn.used = True
+                await asyncio.wait({turn.voice}, timeout=MAX_WAIT)
+                if turn.voice.done() and not turn.voice.cancelled():
+                    voice = turn.voice.result()
+                if turns.get(chat.conversation_id) is not turn:
+                    turn = None
+            home = hass.states.is_state(PERSON, "home")
+            reason = refusal(turn, voice, time.monotonic(), said, home, satellites)
+        satellite = turn.satellite if turn is not None else None
+        if mode == "on" and satellite and struck_out(satellite, reason, time.monotonic()):
+            reason = "speaker blocked"
+        scores = voice if isinstance(voice, dict) else {}
+        await hass.async_add_executor_job(write_log, {
+            "at": round(time.time(), 1), "mode": mode, "satellite": satellite,
+            **{key: scores.get(key) for key in ("user", "score", "lowest_window", "lowest_piece", "speech_ms",
+                                                  "unscored_ms")},
+            "allowed": reason is None, "reason": reason,
+            "test": chat is not None and chat.conversation_id.startswith(TEST_PREFIX)})
+        if reason is not None:
+            return reason, None
+        state = hass.states.get(satellite)
+        return None, {"where": " ".join((state.name if state else satellite).split()),
+                      "score": voice["score"], "heard": " ".join(turn.heard.split())}
+
+    async def checked(chat, said):
+        """speaker_gate, with any failure of its own counted as a refusal."""
+        try:
+            return await speaker_gate(chat, said)
+        except Exception:
+            logging.getLogger(__name__).exception("Speaker check failed; refused")
+            return "check failed", None
 
     async def consult(call):
         user_id = call.context.user_id
         user = await hass.auth.async_get_user(user_id) if user_id else None
-        if user is None or not user.is_active or not user.is_admin:
+        chat = current_session.get()
+        said, searched = conversation(current_chat_log.get())
+        spoken = None
+        if user_id is None and mode != "off":
+            refused, spoken = await checked(chat, said)
+            if refused or mode != "on":
+                raise Unauthorized()
+        elif user is None or not user.is_active or not user.is_admin:
             raise Unauthorized()
         if set(call.data) != {"question"}:
             raise HomeAssistantError("Voice consult accepts only question")
         question = call.data["question"]
         if not isinstance(question, str) or not question.strip() or len(question) > 2000:
             raise HomeAssistantError("Voice question must contain 1 to 2000 characters")
+        # A web page must not be able to put a question to TARS.
+        if searched:
+            raise HomeAssistantError("Voice consult not available after a web search")
+        # Nor may anything said or read earlier in the talk word it, by way of the assistant.
+        # A speaker sends the words heard. A signed-in user sends their own once the web was read.
+        if spoken:
+            question = spoken["heard"]
+        elif chat is not None and chat.conversation_id in hass.data.get("voicesearch_used", ()):
+            question = said
+            if not isinstance(question, str) or not question.strip() or len(question) > 2000:
+                raise HomeAssistantError("Voice question must contain 1 to 2000 characters")
+        # A test turn stops here, so it can neither post nor use up the slot
+        # and cooldown that a real question needs during the same test run.
+        if chat is not None and chat.conversation_id.startswith(TEST_PREFIX):
+            held = {"conversation_id": chat.conversation_id, "question": question}
+            if mode != "off" and spoken is None:
+                refused, judged = await checked(chat, said)
+                held["speaker_gate"] = refused or "allowed"
+                if judged:
+                    held["question"] = judged["heard"]
+            hass.bus.async_fire("claw_voice_consult_held", held)
+            return {"status": 200, "content": {"ok": True, "held": True}}
         now = time.monotonic()
         if admission["busy"] or now < admission["until"]:
             raise HomeAssistantError("Voice consult busy; retry after the cooldown")
@@ -40,12 +228,10 @@ def install():
         # most one accepted attempt per minute across all callers, even on error.
         admission["busy"] = True
         admission["until"] = now + 60
-        muted = hass.states.is_state("input_boolean.voice_consult_test_mode", "on")
         payload = {
-            "message": ("[VOICE-CONSULT-TEST] " if muted else "[VOICE-CONSULT-ASYNC] ")
-            + question.strip() + " (asked by voice)",
+            "message": message(question, spoken),
             "name": "HA-Voice-Consult", "agentId": config.get("agent_id", "voice"),
-            "thinking": "low", "deliver": not muted,
+            "thinking": "low", "deliver": True,
             "channel": config.get("channel", "telegram"), "to": config["chat_id"],
             "timeoutSeconds": 45,
         }
@@ -95,15 +281,38 @@ def install():
                     return {"status": 200, "content": result}
         except HomeAssistantError:
             raise
+        except ClientConnectorError:
+            # Refused, DNS or TLS setup: nothing was sent, so no run can exist.
+            dispatched = False
+            raise HomeAssistantError("Voice hook unreachable") from None
         except Exception:
             raise HomeAssistantError("Voice hook request failed") from None
         finally:
             if not accepted and not dispatched:
                 admission["busy"] = False
 
-    # Never also define a raw YAML rest_command with this name: it would bypass these checks.
-    hass.services.async_register("rest_command", "claw_voice_consult", consult,
-                                 supports_response=SupportsResponse.OPTIONAL)
+    # Preserve the existing ask_tars target. The YAML raw service MUST be gone.
+    @callback
+    def register(_event=None):
+        hass.services.async_register("rest_command", "claw_voice_consult", consult,
+                                     supports_response=SupportsResponse.OPTIONAL)
+
+    # rest_command.reload removes every rest_command service, this one included.
+    @callback
+    def removed(data):
+        return data.get("domain") == "rest_command" and data.get("service") == "claw_voice_consult"
+
+    unwatch()
+    register()
+    hass.data["voiceconsult_unwatch"] = hass.bus.async_listen(
+        EVENT_SERVICE_REMOVED, register, event_filter=removed)
+
+
+@pyscript_compile
+def unwatch():
+    stop_watching = Function.hass.data.pop("voiceconsult_unwatch", None)
+    if stop_watching is not None:
+        stop_watching()
 
 
 @time_trigger("startup")
@@ -113,6 +322,7 @@ def start():
 
 @pyscript_compile
 def uninstall():
+    unwatch()
     Function.hass.services.async_remove("rest_command", "claw_voice_consult")
 
 

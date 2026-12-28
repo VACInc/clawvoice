@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from aiohttp import web
@@ -301,3 +303,44 @@ def test_resolve_device_cpu_cuda_and_prefix() -> None:
         resolve_device(_Torch(False), "cuda")
     with pytest.raises(RuntimeError):
         resolve_device(_Torch(False), "cuda:1")
+
+
+def test_lowest_window_exposes_a_second_voice() -> None:
+    rate = 1000
+    # Whole turn 0.8, then 1.2 s windows every 0.6 s over 2.6 s of speech, plus the tail.
+    vectors = [[0.8, 0.6], [1.0, 0.0], [0.9, 0.436], [0.3, 0.954], [0.6, 0.8]]
+    backend = _Backend(vectors=vectors)
+    engine = _engine(primary=backend)
+    engine.store.add(backend.store_key, "vito", np.asarray([1.0, 0.0]))
+    engine.max_audio_seconds = 5.0
+    result = engine.identify(_audio(2600, rate), "den", windows=True)
+    assert result["confidence"] == pytest.approx(0.8)
+    assert result["lowest_window"] == pytest.approx(0.3, abs=1e-3)
+
+    backend = _Backend(vectors=[[1.0, 0.0]] * 4)
+    engine = _engine(primary=backend)
+    engine.store.add(backend.store_key, "vito", np.asarray([1.0, 0.0]))
+    assert engine.identify(_audio(1199, rate), "den", windows=True)["lowest_window"] is None
+    assert "lowest_window" not in engine.identify(_audio(1300, rate), "den")
+    assert engine.identify(_audio(1200, rate), "den", windows=True)["lowest_window"] == pytest.approx(1.0)
+
+
+def test_a_short_second_voice_and_unscored_speech_are_reported() -> None:
+    # Whole turn, one 1.2 s window plus the tail, then the two pieces: VAC and a short guest.
+    backend = _Backend(vectors=[[0.9, 0.436], [1.0, 0.0], [0.8, 0.6], [1.0, 0.0], [0.1, 0.995]])
+    engine = _engine(primary=backend)
+    engine.store.add(backend.store_key, "vito", np.asarray([1.0, 0.0]))
+    turn = _audio(1300, 1000)
+    engine.trimmer = SimpleNamespace(
+        trim=lambda audio: audio, split=lambda audio: ([turn.samples[:900], turn.samples[900:]], 420.0)
+    )
+    result = engine.identify(turn, "den", windows=True)
+    assert result["lowest_window"] == pytest.approx(0.8, abs=1e-3)
+    assert result["lowest_piece"] == pytest.approx(0.1, abs=1e-3)
+    assert result["unscored_ms"] == 420.0
+
+    backend._vectors[:] = [[1.0, 0.0]] * 9
+    assert "lowest_piece" not in engine.identify(turn, "den")
+    engine.trimmer = None
+    result = engine.identify(turn, "den", windows=True)
+    assert (result["lowest_piece"], result["unscored_ms"]) == (None, None)

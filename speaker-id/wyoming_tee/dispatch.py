@@ -9,7 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import aiohttp
 
@@ -134,7 +134,12 @@ class IdentityDispatcher:
         device_id: str,
         utterance_ts: float,
         capture_user: str = "",
+        on_result: Optional[Callable[[Mapping[str, Any]], None]] = None,
     ) -> None:
+        """Score one turn. `on_result` gets the scores before the webhook is tried."""
+        params = {"device_id": device_id}
+        if on_result is not None:
+            params["windows"] = "1"
         try:
             # Joining chunks and constructing a WAV can copy megabytes. Keep it
             # off the event loop that is relaying the STT transcript.
@@ -162,7 +167,7 @@ class IdentityDispatcher:
         try:
             async with session.post(
                 self.config.embed_url,
-                params={"device_id": device_id},
+                params=params,
                 data=wav_bytes,
                 headers={"Content-Type": "audio/wav"},
                 timeout=identify_timeout,
@@ -186,6 +191,19 @@ class IdentityDispatcher:
         if not isinstance(user_id, str) or not isinstance(confidence, (int, float)):
             _LOGGER.warning("Embedding response is missing user_id/confidence")
             return
+        if on_result is not None:
+            vad = result.get("vad")
+            trimmed = isinstance(vad, dict) and vad.get("enabled") is True
+            on_result(
+                {
+                    "user": result.get("candidate_user_id"),
+                    "score": confidence,
+                    "lowest_window": result.get("lowest_window"),
+                    "lowest_piece": result.get("lowest_piece"),
+                    "speech_ms": vad.get("speech_ms") if trimmed else None,
+                    "unscored_ms": result.get("unscored_ms"),
+                }
+            )
         stamp = {
             "device_id": device_id,
             "user_id": user_id,

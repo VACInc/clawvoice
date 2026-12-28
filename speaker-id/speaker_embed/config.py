@@ -84,7 +84,7 @@ class SpeakerConfig:
         titanet_default = str(model_dir / "speakerverification_en_titanet_large.nemo")
         users = frozenset(
             user.strip()
-            for user in env.get("ALLOWED_ENROLL_USERS", "alice").split(",")
+            for user in env.get("ALLOWED_ENROLL_USERS", "vito").split(",")
             if user.strip()
         )
         if not users:
@@ -108,7 +108,7 @@ class SpeakerConfig:
             raise ValueError("RAW_CHANNELS must be <= 8")
 
         return cls(
-            host=env.get("SPEAKER_HOST", "0.0.0.0"),
+            host=env.get("SPEAKER_HOST", "127.0.0.1"),
             port=_int(env, "SPEAKER_PORT", 8099, minimum=1),
             model_dir=model_dir,
             enrollment_dir=enrollment_dir,
