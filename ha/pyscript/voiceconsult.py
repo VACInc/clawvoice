@@ -182,6 +182,11 @@ def install():
             logging.getLogger(__name__).exception("Speaker check failed; refused")
             return "check failed", None
 
+    def checked_question(question):
+        if not isinstance(question, str) or not question.strip() or len(question) > 2000:
+            raise HomeAssistantError("Voice question must contain 1 to 2000 characters")
+        return question
+
     async def consult(call):
         user_id = call.context.user_id
         user = await hass.auth.async_get_user(user_id) if user_id else None
@@ -196,20 +201,16 @@ def install():
             raise Unauthorized()
         if set(call.data) != {"question"}:
             raise HomeAssistantError("Voice consult accepts only question")
-        question = call.data["question"]
-        if not isinstance(question, str) or not question.strip() or len(question) > 2000:
-            raise HomeAssistantError("Voice question must contain 1 to 2000 characters")
+        question = checked_question(call.data["question"])
         # A web page must not be able to put a question to TARS.
         if searched:
             raise HomeAssistantError("Voice consult not available after a web search")
         # Nor may anything said or read earlier in the talk word it, by way of the assistant.
         # A speaker sends the words heard. A signed-in user sends their own once the web was read.
         if spoken:
-            question = spoken["heard"]
+            question = checked_question(spoken["heard"])
         elif chat is not None and chat.conversation_id in hass.data.get("voicesearch_used", ()):
-            question = said
-            if not isinstance(question, str) or not question.strip() or len(question) > 2000:
-                raise HomeAssistantError("Voice question must contain 1 to 2000 characters")
+            question = checked_question(said)
         # A test turn stops here, so it can neither post nor use up the slot
         # and cooldown that a real question needs during the same test run.
         if chat is not None and chat.conversation_id.startswith(TEST_PREFIX):
