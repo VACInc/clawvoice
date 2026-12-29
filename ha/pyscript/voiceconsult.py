@@ -5,6 +5,8 @@ replace the trusted ServiceCall.context, as it can in a pyscript decorator.
 """
 from custom_components.pyscript.function import Function
 
+UNKNOWN = "Voice consult completion unknown. An administrator must check the previous request."
+
 
 @pyscript_compile
 def install():
@@ -23,6 +25,12 @@ def install():
     admission = hass.data.setdefault("voiceconsult_admission", {"until": 0.0, "busy": False})
     session = async_get_clientsession(hass, verify_ssl=True)
 
+    def unknown_completion(call):
+        # The voice script continues on service errors and loses their text.
+        if getattr(call, "return_response", False):
+            return {"status": 503, "content": {"ok": False, "reason": UNKNOWN}}
+        raise HomeAssistantError(UNKNOWN) from None
+
     async def consult(call):
         user_id = call.context.user_id
         user = await hass.auth.async_get_user(user_id) if user_id else None
@@ -34,11 +42,18 @@ def install():
         if not isinstance(question, str) or not question.strip() or len(question) > 2000:
             raise HomeAssistantError("Voice question must contain 1 to 2000 characters")
         now = time.monotonic()
-        if admission["busy"] or now < admission["until"]:
+        if admission["busy"]:
+            task = admission.get("task")
+            if task is None or task.done():
+                return unknown_completion(call)
+            raise HomeAssistantError("Voice consult already in progress")
+        if now < admission["until"]:
             raise HomeAssistantError("Voice consult busy; retry after the cooldown")
         # No awaits between checking and reserving. One POST at a time and at
         # most one accepted attempt per minute across all callers, even on error.
-        admission["busy"] = True
+        # Track the sender until the observer takes over. A held slot without
+        # a live task is uncertain, including holds from before a reload.
+        admission.update(busy=True, run_id=None, task=asyncio.current_task())
         admission["until"] = now + 60
         muted = hass.states.is_state("input_boolean.voice_consult_test_mode", "on")
         payload = {
@@ -68,10 +83,15 @@ def install():
                             raise HomeAssistantError("Voice completion receipt invalid")
                 admission["busy"] = False
                 admission["run_id"] = None
-            except Exception:
-                # Unknown completion fails closed. Never free a slot just because
-                # the HTTP client timed out while the Gateway may still be busy.
-                logging.getLogger(__name__).error("Voice completion unconfirmed; admission held")
+            except (Exception, asyncio.CancelledError) as exc:
+                # Match the Gateway journal without logging arbitrary response text.
+                try:
+                    reference = str(uuid.UUID(run_id))
+                except ValueError:
+                    reference = "unavailable"
+                logging.getLogger(__name__).error("Voice completion unknown. Admission held. runId=%s", reference)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
 
         dispatched = False
         accepted = False
@@ -85,10 +105,11 @@ def install():
                         # A proxy 5xx can hide an accepted upstream run.
                         if response.status in {400, 401, 403, 404, 413, 429}:
                             dispatched = False
-                        raise HomeAssistantError("Voice hook did not accept request")
+                            raise HomeAssistantError("Voice hook did not accept request")
+                        return unknown_completion(call)
                     result = await response.json()
                     if result.get("ok") is not True or not isinstance(result.get("runId"), str):
-                        raise HomeAssistantError("Voice hook returned no acceptance receipt")
+                        return unknown_completion(call)
                     admission["run_id"] = result["runId"]
                     admission["task"] = hass.async_create_task(observe_completion(result["runId"]))
                     accepted = True
@@ -96,10 +117,13 @@ def install():
         except HomeAssistantError:
             raise
         except Exception:
-            raise HomeAssistantError("Voice hook request failed") from None
+            return unknown_completion(call)
         finally:
-            if not accepted and not dispatched:
-                admission["busy"] = False
+            if not accepted:
+                admission["task"] = None
+                admission["busy"] = dispatched
+                if dispatched:
+                    logging.getLogger(__name__).error("Voice completion unknown. Admission held. No acceptance receipt.")
 
     # Never also define a raw YAML rest_command with this name: it would bypass these checks.
     hass.services.async_register("rest_command", "claw_voice_consult", consult,
