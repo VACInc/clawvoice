@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from wyoming.audio import AudioChunk
@@ -11,7 +12,7 @@ from wyoming.event import Event
 from wyoming_tee.config import TeeConfig
 from wyoming_tee.dispatch import IdentityDispatcher, Utterance, WebhookPoster
 from wyoming_tee.protocol import WyomingFrameError, read_raw_event
-from wyoming_tee.proxy import ConnectionTee, UtteranceBuffer
+from wyoming_tee.proxy import ConnectionTee, TeeProxy, UtteranceBuffer
 
 from .helpers import tee_config
 
@@ -250,6 +251,43 @@ async def test_frame_limits_types_and_null_data() -> None:
         )
 
 
+@pytest.mark.asyncio
+async def test_retry_warnings_count_timeout_and_status_attempts(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    poster, session = _poster([], webhook_retries=1)
+    session.post = Mock(side_effect=[asyncio.TimeoutError(), _Response(503)])
+    assert await poster.post({"user_id": "alice"}) is False
+    assert "HA webhook unavailable (attempt 1/2)" in caplog.messages
+    assert "HA webhook returned status 503 (attempt 2/2)" in caplog.messages
+
+
+@pytest.mark.asyncio
+async def test_proxy_reports_bound_port_until_closed(monkeypatch) -> None:
+    server = Mock(wait_closed=AsyncMock())
+    listener = Mock()
+    listener.getsockname.return_value = ("localhost", 32123)
+    server.sockets = [listener]
+    monkeypatch.setattr(asyncio, "start_server", AsyncMock(return_value=server))
+    proxy = TeeProxy(tee_config(1))
+    await proxy.start()
+    assert proxy.port == 32123
+    await proxy.close()
+    assert proxy.port == 0
+
+
+def test_buffer_rejects_channel_change() -> None:
+    buffer = UtteranceBuffer(100)
+    buffer.start(16000, 2, 1)
+    buffer.append(AudioChunk(rate=16000, width=2, channels=2, audio=b"abcd"))
+    assert buffer.finish() is None
+
+
+def test_identify_timeout_minimum() -> None:
+    assert TeeConfig.from_env({"IDENTIFY_TIMEOUT_SECONDS": "0.1"}).identify_timeout_seconds == 0.1
+    with pytest.raises(ValueError):
+        TeeConfig.from_env({"IDENTIFY_TIMEOUT_SECONDS": "0.09"})
+
+
 def test_buffer_exact_overflow_and_format() -> None:
     exact = UtteranceBuffer(4)
     exact.append(AudioChunk(rate=16000, width=2, channels=1, audio=b"abcd"))
@@ -306,3 +344,35 @@ def test_tee_config_bounds_and_urls(tmp_path) -> None:
     assert TeeConfig.from_env({"SHADOW": "yes"}).shadow is True
     assert TeeConfig.from_env({"SHADOW": "off"}).shadow is False
     assert TeeConfig.from_env({"CAPTURE_DIR": str(tmp_path)}).capture_dir == tmp_path
+
+
+@pytest.mark.asyncio
+async def test_capture_permissions_and_embed_auth_header(tmp_path, monkeypatch) -> None:
+    import stat
+    import uuid
+
+    monkeypatch.setattr(asyncio, "to_thread", _inline)
+    cap_root = tmp_path / "captures"
+    saved = IdentityDispatcher._write_capture(cap_root, "jackie", b"RIFF")
+    assert stat.S_IMODE(cap_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(saved.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(saved.stat().st_mode) == 0o600
+
+    cred_file = tmp_path / "id.cred"
+    cred_val = uuid.uuid4().hex
+    cred_file.write_text(cred_val + "\n")
+    seen_headers: list[dict] = []
+
+    class _HeaderSession:
+        def post(self, url, **kwargs):
+            seen_headers.append(dict(kwargs.get("headers") or {}))
+            return _Response(200, body={"user_id": "vito", "confidence": 0.9})
+
+    cfg = tee_config(1, embed_token_file=cred_file)
+    dispatcher = IdentityDispatcher(cfg, _HeaderSession())  # type: ignore[arg-type]
+    await dispatcher.process(
+        Utterance((b"\x00\x00",), 16000, 2, 1),
+        device_id="respeaker",
+        utterance_ts=1.0,
+    )
+    assert seen_headers[0]["Authorization"] == f"Bearer {cred_val}"
