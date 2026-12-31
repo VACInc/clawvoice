@@ -129,9 +129,10 @@ async def converse(hass, user, chat_log):
     session = async_get_clientsession(hass)
     messages = [{"role":"system", "content":PROMPT}, {"role":"user", "content":user.text}]
     route = None
+    query_id = None
 
     async def request(body):
-        nonlocal route
+        nonlocal route, query_id
         if searched:
             headers["X-Voice-Searched"] = "1"
         async with session.post(URL, headers=headers, auth=BasicAuth("local", "none"),
@@ -139,6 +140,7 @@ async def converse(hass, user, chat_log):
                                 json=body) as response:
             response.raise_for_status()
             payload = await response.json()
+            query_id = response.headers.get("X-Voice-Query-Id")
             person = response.headers["X-Voice-Person"]
             voice = response.headers["X-Voice-TTS-Voice"]
             profile = response.headers.get("X-Voice-TTS-Profile")
@@ -152,7 +154,27 @@ async def converse(hass, user, chat_log):
         route = person, voice
         return payload
 
-    def finish(response, native=False):
+    async def remember_query(local):
+        # Only the current spoken state answer belongs to this recognized
+        # speaker. HA's chat log can span different people on the same device.
+        if (not query_id or route[0] == "unknown"
+                or getattr(local, "response_type", None) is not intent.IntentResponseType.QUERY_ANSWER
+                or cid in hass.data.get("voicesearch_used", ())):
+            return
+        answer = (local.speech.get("plain") or {}).get("speech", "")
+        if not answer.strip():
+            return
+        data = {"id":query_id, "question":user.text, "answer":answer}
+        try:
+            async with asyncio.timeout(.04):
+                async with session.post(URL, headers=headers, auth=BasicAuth("local", "none"),
+                                        allow_redirects=False, json={"voice_native_answer":data}) as response:
+                    return response.status == 204
+        except (TimeoutError, ClientError):
+            # Losing follow-up context must not replay or delay the local intent.
+            return False
+
+    def finish(response, native=False, remembered=False):
         # Bind only this run, before HA hands any text to the speech stream.
         voice = route[1]
         if stream is not None:
@@ -163,6 +185,7 @@ async def converse(hass, user, chat_log):
                        "profile":"small_speaker" if watcher else None}
             if native:
                 receipt["native"] = True
+                receipt["remembered"] = bool(remembered)
                 receipt["acknowledge"] = chime
             hass.bus.async_fire("voice_engine_test", receipt)
         return response
@@ -180,7 +203,7 @@ async def converse(hass, user, chat_log):
                 if cid not in hass.data.get("voicesearch_used", ()):
                     local = await conversation.async_handle_intents(hass, user, chat_log)
                     if local is not None:
-                        return finish(local, native=True)
+                        return finish(local, native=True, remembered=await remember_query(local))
 
             for attempt in range(5):
                 payload = await request({"model":"local", "messages":messages})
