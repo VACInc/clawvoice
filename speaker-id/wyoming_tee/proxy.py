@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional, Protocol, Set
+from typing import Any, Callable, Mapping, Optional, Protocol, Set
 
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import Event
@@ -29,6 +30,7 @@ class Dispatcher(Protocol):
         device_id: str,
         utterance_ts: float,
         capture_user: str = "",
+        on_result: Optional[Callable[[Mapping[str, Any]], None]] = None,
     ) -> None: ...
 
     async def close(self) -> None: ...
@@ -107,6 +109,9 @@ class ConnectionTee:
         self.buffer = UtteranceBuffer(proxy.config.max_utterance_bytes)
         self.device_id = proxy.config.device_id
         self.capture_user = proxy.config.capture_user
+        # Set only when the client asked for the voice result on this connection.
+        self.wants_identity = False
+        self.identity: Optional[asyncio.Future[Optional[Mapping[str, Any]]]] = None
 
     @staticmethod
     def _nested_value(data: Any, key: str) -> Optional[str]:
@@ -135,6 +140,11 @@ class ConnectionTee:
             # A per-turn capture request must not leak into later turns on a
             # persistent Wyoming connection.
             self.capture_user = self.proxy.config.capture_user
+            context = event.data.get("context")
+            self.wants_identity = (
+                isinstance(context, dict) and context.get("speaker") is True
+            )
+            self.identity = None
         self._observe_context(event)
         if AudioStart.is_type(event.type):
             audio_start = AudioStart.from_event(event)
@@ -146,11 +156,14 @@ class ConnectionTee:
         if AudioStop.is_type(event.type):
             utterance = self.buffer.finish()
             if utterance is not None:
+                if self.wants_identity:
+                    self.identity = asyncio.get_running_loop().create_future()
                 self.proxy.dispatch(
                     utterance,
                     device_id=self.device_id,
                     capture_user=self.capture_user,
                     utterance_ts=time.time(),
+                    identity=self.identity,
                 )
 
 
@@ -175,16 +188,28 @@ class TeeProxy:
         device_id: str,
         capture_user: str,
         utterance_ts: float,
+        identity: Optional[asyncio.Future[Optional[Mapping[str, Any]]]] = None,
     ) -> None:
+        extra: dict[str, Any] = {}
+        if identity is not None:
+
+            def settle(result: Optional[Mapping[str, Any]] = None) -> None:
+                if not identity.done():
+                    identity.set_result(result)
+
+            extra["on_result"] = settle
         task = asyncio.create_task(
             self.dispatcher.process(
                 utterance,
                 device_id=device_id,
                 capture_user=capture_user,
                 utterance_ts=utterance_ts,
+                **extra,
             ),
             name="speaker identity dispatch",
         )
+        if identity is not None:
+            task.add_done_callback(lambda _task: settle())
         self._background.add(task)
         task.add_done_callback(self._background_done)
 
@@ -226,12 +251,43 @@ class TeeProxy:
             # Inspection happens only after the exact frame has entered the STT socket.
             tee.observe(frame.event)
 
+    async def _may_see_identity(self, writer: asyncio.StreamWriter) -> bool:
+        """Only listed hosts get scores, so nobody can tune a fake voice against them."""
+        peer = writer.get_extra_info("peername")
+        for host in self.config.identity_clients if peer else ():
+            with contextlib.suppress(OSError):
+                found = await asyncio.get_running_loop().getaddrinfo(host, None)
+                if peer[0] in {entry[4][0] for entry in found}:
+                    return True
+        return False
+
+    async def _send_identity(
+        self, writer: asyncio.StreamWriter, identity: asyncio.Future[Any]
+    ) -> None:
+        """One last event after the transcript stream ended: who spoke this turn."""
+        if not await self._may_see_identity(writer):
+            _LOGGER.warning("Voice result withheld: client not in IDENTITY_CLIENTS")
+            return
+        with contextlib.suppress(asyncio.TimeoutError):
+            result = await asyncio.wait_for(
+                identity, self.config.identify_timeout_seconds
+            )
+            if result is not None:
+                event = {"type": "speaker", "data": dict(result)}
+                writer.write(json.dumps(event).encode() + b"\n")
+                await writer.drain()
+
     async def _relay_stt_to_client(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        tee: Optional[ConnectionTee] = None,
     ) -> None:
         while True:
             data = await reader.read(self.config.relay_buffer_bytes)
             if not data:
+                if tee is not None and tee.identity is not None:
+                    await self._send_identity(writer, tee.identity)
                 await self._half_close(writer)
                 return
             writer.write(data)
@@ -257,7 +313,7 @@ class TeeProxy:
                 name="Wyoming client to STT",
             )
             downstream = asyncio.create_task(
-                self._relay_stt_to_client(backend_reader, client_writer),
+                self._relay_stt_to_client(backend_reader, client_writer, tee),
                 name="Wyoming STT to client",
             )
             relay_tasks.update((upstream, downstream))

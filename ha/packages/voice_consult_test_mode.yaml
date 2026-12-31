@@ -1,6 +1,7 @@
-# Keeps benchmark/E2E voice traffic out of your chat.
-# While on, rest_command.claw_voice_consult still reaches the agent but sends
-# deliver:false, so the answer is logged and never announced.
+# Shows that a voice test run is in progress, so other voice tests can wait for it.
+# It no longer mutes anything by itself: pyscript/apps/voiceconsult.py holds back only
+# turns marked as tests, so a real question asked during a test run is still answered.
+# Give your test turns a conversation ID starting "voicetest-" and set this while they run.
 input_boolean:
   voice_consult_test_mode:
     name: Voice Consult Test Mode
@@ -9,7 +10,7 @@ input_boolean:
 automation:
   - id: voice_consult_test_mode_auto_off
     alias: "Voice Consult Test Mode Auto-Off"
-    description: "Turns test mode off after 30 minutes so real voice consults never stay muted."
+    description: "Turns the test indicator off after 30 minutes and at every HA start, in case a run was killed."
     mode: restart
     triggers:
       - trigger: state
