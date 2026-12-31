@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 import time
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 import numpy as np
@@ -16,16 +19,22 @@ from .store import EmbeddingStore, normalize
 
 _LOGGER = logging.getLogger(__name__)
 _SAFE_USER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SAFE_SOURCE_DEVICE = re.compile(r"^[A-Za-z0-9_.:/@ -]{0,128}$")
+VALID_DEVICE_CLASSES = frozenset({"room", "close_mic", "telephony", "unknown"})
+WINDOW_SECONDS = 1.2
 
 
 @dataclass(frozen=True)
 class Thresholds:
     low: float
     high: float
+    margin: float = 0.0
 
     def __post_init__(self) -> None:
         if not (-1.0 <= self.low <= self.high <= 1.0):
             raise ValueError("thresholds must satisfy -1 <= low <= high <= 1")
+        if not (0.0 <= self.margin <= 2.0):
+            raise ValueError("margin must satisfy 0 <= margin <= 2")
 
 
 @dataclass(frozen=True)
@@ -34,12 +43,19 @@ class Decision:
     confidence: float
     status: str
     candidate_user_id: Optional[str]
+    margin: Optional[float] = None
+    top2: tuple[tuple[str, float], ...] = ()
 
     def as_dict(self) -> Dict[str, Any]:
         result: Dict[str, Any] = {
             "user_id": self.user_id,
             "confidence": round(float(self.confidence), 6),
             "status": self.status,
+            "margin": round(float(self.margin), 6) if self.margin is not None else None,
+            "top2": [
+                {"user_id": user, "score": round(float(score), 6)}
+                for user, score in self.top2
+            ],
         }
         if self.candidate_user_id is not None:
             result["candidate_user_id"] = self.candidate_user_id
@@ -52,19 +68,26 @@ def decide(
     thresholds: Thresholds,
 ) -> Decision:
     if not centroids:
-        return Decision("unknown", 0.0, "unknown", None)
+        return Decision("unknown", 0.0, "unknown", None, margin=None, top2=())
     query = normalize(embedding)
-    scores = {
-        user: float(np.dot(query, normalize(centroid)))
+    scores = [
+        (
+            user,
+            max(-1.0, min(1.0, float(np.dot(query, normalize(centroid))))),
+        )
         for user, centroid in centroids.items()
-    }
-    user, score = max(scores.items(), key=lambda item: item[1])
-    score = max(-1.0, min(1.0, score))
+    ]
+    scores.sort(key=lambda item: (-item[1], item[0]))
+    top2 = tuple(scores[:2])
+    user, score = top2[0]
+    margin = float(top2[0][1] - top2[1][1]) if len(top2) >= 2 else None
     if score >= thresholds.high:
-        return Decision(user, score, "accepted", user)
+        if margin is not None and margin < thresholds.margin:
+            return Decision("unknown", score, "uncertain", user, margin=margin, top2=top2)
+        return Decision(user, score, "accepted", user, margin=margin, top2=top2)
     if score >= thresholds.low:
-        return Decision("unknown", score, "uncertain", user)
-    return Decision("unknown", score, "unknown", user)
+        return Decision("unknown", score, "uncertain", user, margin=margin, top2=top2)
+    return Decision("unknown", score, "unknown", user, margin=margin, top2=top2)
 
 
 class SpeakerEngine:
@@ -81,6 +104,7 @@ class SpeakerEngine:
         min_audio_ms: int = 300,
         max_audio_seconds: float = 30.0,
         trimmer=None,
+        capture_dir: Optional[Path] = None,
     ):
         if trimmer is not None and not shadow:
             raise ValueError("speech trimming is SHADOW-only")
@@ -94,6 +118,17 @@ class SpeakerEngine:
         self.shadow = shadow
         self.min_audio_ms = min_audio_ms
         self.max_audio_seconds = max_audio_seconds
+        self.capture_dir = Path(capture_dir) if capture_dir is not None else None
+
+    def preload(self) -> None:
+        if self.primary.ready and hasattr(self.primary, "preload"):
+            self.primary.preload()
+        if (
+            self.secondary is not None
+            and self.secondary.ready
+            and hasattr(self.secondary, "preload")
+        ):
+            self.secondary.preload()
 
     def _validate_audio(self, audio: DecodedAudio) -> None:
         if audio.seconds * 1000.0 < self.min_audio_ms:
@@ -105,10 +140,33 @@ class SpeakerEngine:
         if not np.isfinite(audio.samples).all():
             raise ValueError("audio contains non-finite samples")
 
-    def identify(self, audio: DecodedAudio, device_id: str) -> Dict[str, Any]:
+    def _lowest(self, parts, sample_rate: int, user: str) -> Optional[float]:
+        """Lowest score for `user` over parts of a turn; a second voice in it lowers it."""
+        centroid = normalize(self.store.centroids(self.primary.store_key)[user])
+        return min(
+            (
+                float(np.dot(normalize(self.primary.embed(part, sample_rate)), centroid))
+                for part in parts
+            ),
+            default=None,
+        )
+
+    @staticmethod
+    def _windows(audio: DecodedAudio):
+        size = int(WINDOW_SECONDS * audio.sample_rate)
+        last = audio.samples.size - size
+        starts = sorted({*range(0, last + 1, size // 2), last}) if last >= 0 else ()
+        return [audio.samples[start : start + size] for start in starts]
+
+    def identify(
+        self, audio: DecodedAudio, device_id: str, windows: bool = False
+    ) -> Dict[str, Any]:
         self._validate_audio(audio)
         original_ms = round(audio.seconds * 1000, 3)
+        pieces, unscored_ms = [], None
         if self.trimmer is not None:
+            if windows:
+                pieces, unscored_ms = self.trimmer.split(audio)
             audio = self.trimmer.trim(audio)
         started = time.perf_counter()
         embedding = self.primary.embed(audio.samples, audio.sample_rate)
@@ -118,6 +176,14 @@ class SpeakerEngine:
             self.thresholds,
         )
         result = decision.as_dict()
+        if windows and decision.candidate_user_id is not None:
+            user = decision.candidate_user_id
+            result["lowest_window"] = self._lowest(
+                self._windows(audio), audio.sample_rate, user
+            )
+            # Someone who adds two words is too short to fill a window.
+            result["lowest_piece"] = self._lowest(pieces, audio.sample_rate, user)
+            result["unscored_ms"] = unscored_ms
         result.update(
             {
                 "device_id": device_id,
@@ -146,14 +212,39 @@ class SpeakerEngine:
                 result["shadow_error"] = type(exc).__name__
         return result
 
-    def enroll(self, audio: DecodedAudio, user: str) -> Dict[str, Any]:
+    def enroll(
+        self,
+        audio: DecodedAudio,
+        user: str,
+        *,
+        device_class: str = "unknown",
+        source_device: str = "",
+    ) -> Dict[str, Any]:
         self._validate_audio(audio)
         if not _SAFE_USER.fullmatch(user):
             raise ValueError("user contains unsupported characters")
         if user not in self.allowed_users:
             raise PermissionError(f"enrollment is not allowed for user {user!r}")
+        normalized_class = (device_class or "unknown").strip().lower()
+        if normalized_class not in VALID_DEVICE_CLASSES:
+            raise ValueError(
+                f"device_class must be one of {sorted(VALID_DEVICE_CLASSES)}"
+            )
+        cleaned_source = (source_device or "").strip()
+        if not _SAFE_SOURCE_DEVICE.fullmatch(cleaned_source):
+            raise ValueError("source_device contains unsupported characters")
 
         started = time.perf_counter()
+        if self.trimmer is not None:
+            frames = audio.samples.size
+            if np.count_nonzero(np.abs(audio.samples) >= 32767 / 32768) * 1000 > frames:
+                raise ValueError("Audio is clipping. Move away from the microphone and try again.")
+            audio = self.trimmer.trim(audio)
+            if audio.seconds < 1.2:
+                raise ValueError("Please record at least 1.2 seconds of speech.")
+            if audio.samples.size * 3 < frames:
+                raise ValueError("Too much silence. Start speaking as soon as recording begins.")
+        speech_ms = round(audio.seconds * 1000.0, 3)
         primary_embedding = self.primary.embed(audio.samples, audio.sample_rate)
         secondary_embedding: Optional[np.ndarray] = None
         secondary_error: Optional[str] = None
@@ -166,22 +257,78 @@ class SpeakerEngine:
                 _LOGGER.exception("TitaNet shadow enrollment failed")
                 secondary_error = type(exc).__name__
 
-        count = self.store.add(self.primary.store_key, user, primary_embedding)
+        sample_meta = {
+            "sample_id": uuid.uuid4().hex,
+            "device_class": normalized_class,
+            "source_device": cleaned_source,
+            "created_at": round(time.time(), 3),
+            "speech_ms": speech_ms,
+        }
+        count = self.store.add(
+            self.primary.store_key, user, primary_embedding, sample_meta=sample_meta,
+            check_reference=self.trimmer is not None,
+        )
         result: Dict[str, Any] = {
             "user": user,
             "samples": count,
+            "sample_id": sample_meta["sample_id"],
+            "device_class": normalized_class,
+            "source_device": cleaned_source,
+            "speech_ms": speech_ms,
             "model": self.primary.name,
             "ms": round((time.perf_counter() - started) * 1000.0, 3),
         }
         if (self.secondary is not None) and (secondary_embedding is not None):
             secondary_count = self.store.add(
-                self.secondary.store_key, user, secondary_embedding
+                self.secondary.store_key,
+                user,
+                secondary_embedding,
+                sample_meta=sample_meta,
             )
             result["shadow_model"] = self.secondary.name
             result["shadow_samples"] = secondary_count
         elif secondary_error is not None:
             result["shadow_error"] = secondary_error
         return result
+
+    def reset_user(self, user: str) -> Dict[str, Any]:
+        if not _SAFE_USER.fullmatch(user):
+            raise ValueError("user contains unsupported characters")
+        if user not in self.allowed_users:
+            raise PermissionError(f"reset is not allowed for user {user!r}")
+        removed: list[str] = []
+        if self.store.reset(self.primary.store_key, user):
+            removed.append(self.primary.store_key)
+        if self.secondary is not None and self.store.reset(
+            self.secondary.store_key, user
+        ):
+            removed.append(self.secondary.store_key)
+        _LOGGER.info("Audit: reset voiceprint user=%s removed_models=%s", user, removed)
+        return {"user": user, "reset": True, "removed_models": removed}
+
+    def delete_user(self, user: str) -> Dict[str, Any]:
+        if not _SAFE_USER.fullmatch(user):
+            raise ValueError("user contains unsupported characters")
+        removed_models = self.store.delete_user(user)
+        removed_captures = 0
+        if self.capture_dir is not None:
+            base = self.capture_dir.resolve()
+            target = (base / user).resolve()
+            if target.parent == base and target.is_dir():
+                removed_captures = sum(1 for item in target.rglob("*") if item.is_file())
+                shutil.rmtree(target)
+        _LOGGER.info(
+            "Audit: deleted voiceprint user=%s removed_models=%s removed_captures=%d",
+            user,
+            removed_models,
+            removed_captures,
+        )
+        return {
+            "user": user,
+            "deleted": True,
+            "removed_models": removed_models,
+            "removed_captures": removed_captures,
+        }
 
     def enrolled(self) -> Mapping[str, Mapping[str, int]]:
         return self.store.summary()
@@ -198,6 +345,7 @@ class SpeakerEngine:
                 "loaded": bool(self.primary.loaded),
             },
             "titanet_enabled": self.secondary is not None,
+            "enrollment_quality": self.trimmer is not None,
         }
         if self.secondary is not None:
             result["secondary"] = {
