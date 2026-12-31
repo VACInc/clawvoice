@@ -53,8 +53,8 @@ def person_router(scores, ha_user, states, mode):
 
 
 @pyscript_compile
-def refusal(turn, voice, now, said, home, satellites):
-    """Why this spoken turn may not reach TARS, or None if every check holds."""
+def refusal(turn, voice, now, said, home, satellites, *, expected=VOICE):
+    """Check one speaker. Personal TARS consultations always use the owner default."""
     def within(key, low, high):
         # A missing value, text, true, NaN or an impossible number is not a measurement.
         value = voice.get(key)
@@ -68,7 +68,7 @@ def refusal(turn, voice, now, said, home, satellites):
         return "not the words heard"
     if not isinstance(voice, dict):
         return "no voice result"
-    if voice.get("user") != VOICE:
+    if voice.get("user") != expected:
         return "other voice"
     if not within("speech_ms", MIN_SPEECH_MS, MAX_SPEECH_MS):
         return "too little speech"
@@ -147,6 +147,12 @@ def install():
     session = async_get_clientsession(hass, verify_ssl=True)
     mode = gate_mode(config.get("speaker_gate"))
     satellites = config.get("speaker_satellites") or []
+    # The local reply voice has separate opt-ins for an account and each
+    # tested microphone. Neither grants access to personal consultations.
+    member = config.get("member_voice")
+    member = member if isinstance(member, dict) else {}
+    local_mics = member.get("satellites")
+    local_mics = local_mics if isinstance(local_mics, list) else []
     strikes = hass.data.setdefault("voiceconsult_strikes", {})
 
     def write_log(entry):
@@ -170,9 +176,12 @@ def install():
         """Non-consuming preview. Only the consult service may admit a request."""
         if user_id is not None:
             user = await hass.auth.async_get_user(user_id) if user_id and not satellite else None
-            if (user and user.is_active and user.is_admin
-                    and person_router(None, user_id, hass.states, mode) == ("owner", "on")):
-                return {"X-Voice-Auth": "ha_user", "X-Voice-Person": "Owner"}
+            if user and user.is_active:
+                profile, status = person_router(None, user_id, hass.states, mode)
+                if user.is_admin and (profile, status) == ("owner", "on"):
+                    return {"X-Voice-Auth": "ha_user", "X-Voice-Person": "Owner"}
+                if profile == "member" and member.get("companion") is True:
+                    return {"X-Voice-Auth": "ha_user", "X-Voice-Person": "Member"}
             return {}
         turns = hass.data.get("voiceturn") or {}
         turn = turns.get(conversation_id)
@@ -185,13 +194,19 @@ def install():
             return {}
         scores = turn.voice.result()
         now = time.monotonic()
+        expected, home, listed = VOICE, PERSON, satellites
+        if isinstance(scores, dict) and scores.get("user") == "member":
+            if scores.get("margin") is None:
+                return {}
+            expected, home, listed = "member", "person.member", local_mics
         if (now < strikes.get(satellite, {}).get("until", 0)
-                or refusal(turn, scores, now, words, hass.states.is_state(PERSON, "home"), satellites)):
+                or refusal(turn, scores, now, words, hass.states.is_state(home, "home"), listed,
+                           expected=expected)):
             return {}
         headers = {
-            "X-Voice-Auth": "biometric", "X-Voice-Person": VOICE,
+            "X-Voice-Auth": "biometric", "X-Voice-Person": expected,
             "X-Voice-Age-Secs": str(now - turn.heard_at),
-            "X-Voice-Person-Home": "true", "X-Voice-Satellite-Listed": "true",
+            "X-Voice-Person-Home": "true", "X-Voice-Satellite-Listed": "true" if expected == VOICE else "false",
             "X-Voice-Score": str(scores["score"]),
             "X-Voice-Lowest-Window": str(scores["lowest_window"]),
             "X-Voice-Lowest-Piece": str(scores["lowest_piece"]),
