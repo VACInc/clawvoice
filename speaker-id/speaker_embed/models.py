@@ -30,6 +30,9 @@ class EmbeddingBackend(Protocol):
     def ready(self) -> bool:
         """Whether local model artifacts are present."""
 
+    def preload(self) -> None:
+        """Eagerly load weights so the first live request does not pay cold-start latency."""
+
     def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         """Return a one-dimensional normalized speaker embedding."""
 
@@ -141,6 +144,13 @@ class ReDimNetBackend:
         self._model = model
         _LOGGER.info("Loaded %s on %s", self.name, device)
 
+    def preload(self) -> None:
+        with self._lock:
+            self._load()
+            phase = np.arange(16000, dtype=np.float32) / 16000.0
+            warmup = 0.01 * np.sin(2.0 * np.pi * 220.0 * phase).astype(np.float32)
+            self.embed(warmup, 16000)
+
     def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         with self._lock:
             self._load()
@@ -152,18 +162,36 @@ class ReDimNetBackend:
                 waveform = self._torchaudio.functional.resample(
                     waveform, sample_rate, 16000
                 )
-            waveform = waveform.to(self._device)
-            amp_context = (
-                torch.autocast(device_type="cuda", dtype=torch.float16)
-                if self._device.startswith("cuda")
-                else nullcontext()
-            )
-            with torch.inference_mode(), amp_context:
-                embedding = self._model(waveform)
-            if isinstance(embedding, (tuple, list)):
-                embedding = embedding[-1]
-            value = embedding.detach().float().reshape(-1).cpu().numpy()
-            return normalize(value)
+            return normalize(self._predict(waveform).reshape(-1))
+
+    def embed_windows(self, parts: list[np.ndarray], sample_rate: int) -> list[np.ndarray]:
+        """Score equal-length speech windows in order. CPU inference is faster serially."""
+        if not self._device.startswith("cuda") or sample_rate != 16000:
+            return [self.embed(part, sample_rate) for part in parts]
+        rows = []
+        for offset in range(0, len(parts), 8):
+            batch = np.stack(parts[offset:offset + 8]).astype(np.float32, copy=False)
+            with self._lock:
+                values = self._predict(self._torch.from_numpy(batch))
+            if values.ndim != 2 or len(values) != len(batch):
+                raise ValueError("unexpected speaker window count")
+            rows.extend(normalize(row) for row in values)
+        return rows
+
+    def _predict(self, waveform):
+        """Run one or more waveforms with the loaded model under the inference lock."""
+        torch = self._torch
+        waveform = waveform.to(self._device)
+        amp_context = (
+            torch.autocast(device_type="cuda", dtype=torch.float16)
+            if self._device.startswith("cuda")
+            else nullcontext()
+        )
+        with torch.inference_mode(), amp_context:
+            embedding = self._model(waveform)
+        if isinstance(embedding, (tuple, list)):
+            embedding = embedding[-1]
+        return embedding.detach().float().cpu().numpy()
 
 
 class TitaNetBackend:
@@ -236,6 +264,10 @@ class TitaNetBackend:
         self._device = device
         self._model = model
         _LOGGER.info("Loaded %s on %s", self.name, device)
+
+    def preload(self) -> None:
+        with self._lock:
+            self._load()
 
     def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         with self._lock:

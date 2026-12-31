@@ -8,7 +8,7 @@ from typing import Any, Optional
 import pytest
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.asr import Transcribe
-from wyoming.event import async_read_event, async_write_event
+from wyoming.event import Event, async_read_event, async_write_event
 
 from wyoming_tee.dispatch import IdentityDispatcher, Utterance
 from wyoming_tee.proxy import ConnectionTee, TeeProxy
@@ -180,7 +180,7 @@ class FakeHttpSession:
             return FakeResponse(
                 200,
                 json_value={
-                    "user_id": "alice",
+                    "user_id": "vito",
                     "confidence": 0.93,
                     "model": "fake",
                     "ms": 1.0,
@@ -254,7 +254,142 @@ async def test_webhook_retries_while_transcript_path_remains_unblocked(monkeypat
     assert fake_session.stamps[0] == fake_session.stamps[1]
     stamp = fake_session.stamps[-1]
     assert stamp["device_id"] == "test-satellite"
-    assert stamp["user_id"] == "alice"
+    assert stamp["user_id"] == "vito"
     assert stamp["confidence"] == pytest.approx(0.93)
     assert stamp["enforced"] is False
     assert stamp["ts"] == 1234.0
+
+
+class ScoringDispatcher(RecordingDispatcher):
+    """Reports `result` through on_result; None means the scorer gave nothing."""
+
+    def __init__(self, result, delay: float = 0.0):
+        super().__init__()
+        self.result = result
+        self.delay = delay
+        self.asked: list[bool] = []
+
+    async def process(self, utterance, *, on_result=None, **kwargs) -> None:
+        self.asked.append(on_result is not None)
+        await asyncio.sleep(self.delay)
+        if on_result is not None and self.result is not None:
+            on_result(self.result)
+
+
+class PeerWriter(MemoryWriter):
+    def __init__(self, peer: str = "127.0.0.1"):
+        super().__init__()
+        self.peer = peer
+
+    def get_extra_info(self, name):
+        return (self.peer, 4000) if name == "peername" else None
+
+
+async def _spoken_turn(result, *, context=None, peer="127.0.0.1", delay=0.0, clients=("missing.test", "ha.test"), **config):
+    """One turn through both relay directions. Returns the client bytes after the transcript."""
+    async def resolve(host, _port):
+        if host != "ha.test":
+            raise OSError("no such host")
+        return [(2, 1, 6, "", ("127.0.0.1", 0))]
+
+    asyncio.get_running_loop().getaddrinfo = resolve  # type: ignore[method-assign]
+    dispatcher = ScoringDispatcher(result, delay)
+    proxy = TeeProxy(tee_config(10300, identity_clients=clients, **config), dispatcher)
+    tee = ConnectionTee(proxy)
+    ask = MemoryWriter()
+    await async_write_event(Event("transcribe", {"language": "en", "context": context} if context else {}), ask)
+    wire = bytes(ask.data) + (await utterance_wire_bytes(b"\x01\x00" * 800)).split(b"\n", 1)[1][len(b'{"language": "en"}'):]
+    stt_input, client = MemoryWriter(), PeerWriter(peer)
+    await proxy._relay_client_to_stt(memory_reader(wire), stt_input, tee)
+    assert bytes(stt_input.data) == wire
+    transcript = exact_transcript_frame()
+    await proxy._relay_stt_to_client(memory_reader(transcript), client, tee)
+    await proxy.close()
+    assert bytes(client.data).startswith(transcript)
+    assert client.eof
+    return bytes(client.data)[len(transcript):], dispatcher
+
+
+SCORES = {"user": "vito", "score": 0.7, "lowest_window": 0.6, "speech_ms": 1500.0}
+
+
+@pytest.mark.asyncio
+async def test_voice_result_follows_the_transcript_only_when_asked() -> None:
+    extra, dispatcher = await _spoken_turn(SCORES, context={"speaker": True}, delay=0.01)
+    event = await async_read_event(memory_reader(extra))
+    assert (event.type, event.data) == ("speaker", SCORES)
+    assert dispatcher.asked == [True]
+    for context in (None, {"speaker": 1}, {"speaker": "true"}, {"other": True}):
+        extra, dispatcher = await _spoken_turn(SCORES, context=context)
+        assert extra == b""
+        assert dispatcher.asked == [False]
+
+
+@pytest.mark.asyncio
+async def test_no_voice_result_when_scoring_fails_or_is_too_slow() -> None:
+    asked = {"speaker": True}
+    assert (await _spoken_turn(None, context=asked))[0] == b""
+    extra, _ = await _spoken_turn(SCORES, context=asked, delay=0.3, identify_timeout_seconds=0.05)
+    assert extra == b""
+
+
+@pytest.mark.asyncio
+async def test_scores_go_only_to_listed_hosts() -> None:
+    asked = {"speaker": True}
+    assert (await _spoken_turn(SCORES, context=asked, clients=()))[0] == b""
+    assert (await _spoken_turn(SCORES, context=asked, peer="192.0.2.9"))[0] == b""
+
+
+@pytest.mark.asyncio
+async def test_request_does_not_leak_into_the_next_turn() -> None:
+    proxy = TeeProxy(tee_config(10300), ScoringDispatcher(SCORES))
+    tee = ConnectionTee(proxy)
+    tee.observe(Event("transcribe", {"context": {"speaker": True}}))
+    tee.observe(AudioChunk(rate=16000, width=2, channels=1, audio=b"\x01\x00").event())
+    tee.observe(AudioStop().event())
+    assert tee.identity is not None
+    tee.observe(Event("transcribe", {}))
+    assert tee.identity is None
+    assert tee.wants_identity is False
+    await proxy.close()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_reports_scores_before_the_webhook(monkeypatch) -> None:
+    async def inline(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline)
+    body = {"user_id": "unknown", "candidate_user_id": "vito", "status": "uncertain", "confidence": 0.65,
+            "margin": 0.12, "top2": [{"user_id": "vito", "score": 0.65}, {"user_id": "jackie", "score": 0.53}],
+            "lowest_window": 0.55, "lowest_piece": 0.4, "unscored_ms": 0.0,
+            "vad": {"enabled": True, "speech_ms": 1400.0}}
+    seen: list[Any] = []
+
+    class Session:
+        def post(self, url, **kwargs):
+            if url.endswith("/identify"):
+                seen.append(kwargs["params"])
+                return FakeResponse(200, json_value=body)
+            seen.append("webhook")
+            return FakeResponse(200)
+
+    dispatcher = IdentityDispatcher(tee_config(1, ha_webhook_url="http://ha.test/hook"), session=Session())  # type: ignore[arg-type]
+    turn = dict(device_id="sat", utterance_ts=1.0)
+    utterance = Utterance((b"\x01\x00",), 16000, 2, 1)
+    await dispatcher.process(utterance, on_result=seen.append, **turn)
+    expected = {"user": "vito", "user_id": "unknown", "status": "uncertain", "score": 0.65,
+                "margin": 0.12, "top2": [{"user_id": "vito", "score": 0.65}, {"user_id": "jackie", "score": 0.53}],
+                "lowest_window": 0.55, "lowest_piece": 0.4, "speech_ms": 1400.0,
+                "unscored_ms": 0.0}
+    assert seen == [{"device_id": "sat", "windows": "1"}, expected, "webhook"]
+
+    # Untrimmed length is not speech length, so it is not reported as such.
+    seen.clear()
+    body["vad"]["enabled"] = False
+    await dispatcher.process(utterance, on_result=seen.append, **turn)
+    assert seen[1]["speech_ms"] is None
+
+    seen.clear()
+    await dispatcher.process(utterance, **turn)
+    assert seen == [{"device_id": "sat"}, "webhook"]
