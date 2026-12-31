@@ -1,0 +1,11 @@
+{
+  "name": "shim-audio-hints",
+  "sources": [
+    "projects/tars-realtime-shim/audio_hint.py"
+  ],
+  "test_cmd": "python3 projects/tars-realtime-shim/tests/test_fast_audio.py",
+  "timeout_s": 30,
+  "language": "python",
+  "baseline_score": 1,
+  "notes": "Explicit opt-in only for standard TARS requests."
+}

@@ -30,6 +30,9 @@ class QueueBackend:
     def ready(self) -> bool:
         return True
 
+    def preload(self) -> None:
+        self._loaded = True
+
     def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         assert samples.ndim == 1
         assert sample_rate > 0
@@ -40,10 +43,12 @@ class QueueBackend:
 class MemoryStore:
     def __init__(self):
         self.values: dict[tuple[str, str], list[np.ndarray]] = {}
+        self.meta: dict[tuple[str, str], list[dict]] = {}
 
-    def add(self, model_key: str, user: str, embedding: np.ndarray) -> int:
+    def add(self, model_key: str, user: str, embedding: np.ndarray, *, sample_meta=None) -> int:
         values = self.values.setdefault((model_key, user), [])
         values.append(normalize(embedding))
+        self.meta.setdefault((model_key, user), []).append(dict(sample_meta or {}))
         return len(values)
 
     def centroids(self, model_key: str) -> Mapping[str, np.ndarray]:
@@ -58,6 +63,19 @@ class MemoryStore:
         for (model, user), values in self.values.items():
             result.setdefault(model, {})[user] = len(values)
         return result
+
+    def reset(self, model_key: str, user: str) -> bool:
+        removed = (model_key, user) in self.values
+        self.values.pop((model_key, user), None)
+        self.meta.pop((model_key, user), None)
+        return removed
+
+    def delete_user(self, user: str) -> list[str]:
+        removed = sorted(model for (model, u) in list(self.values) if u == user)
+        for model in removed:
+            self.values.pop((model, user), None)
+            self.meta.pop((model, user), None)
+        return removed
 
 
 def synthetic_wav(
@@ -89,7 +107,7 @@ def speaker_config(**overrides) -> SpeakerConfig:
         titanet_checkpoint_sha256="0" * 64,
         titanet_high_threshold=0.90,
         titanet_low_threshold=0.50,
-        allowed_enroll_users=frozenset({"alice"}),
+        allowed_enroll_users=frozenset({"owner"}),
         raw_sample_rate=16000,
         raw_channels=1,
         min_audio_ms=10,

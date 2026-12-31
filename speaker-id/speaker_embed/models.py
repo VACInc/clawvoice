@@ -30,6 +30,9 @@ class EmbeddingBackend(Protocol):
     def ready(self) -> bool:
         """Whether local model artifacts are present."""
 
+    def preload(self) -> None:
+        """Eagerly load weights so the first live request does not pay cold-start latency."""
+
     def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         """Return a one-dimensional normalized speaker embedding."""
 
@@ -141,6 +144,13 @@ class ReDimNetBackend:
         self._model = model
         _LOGGER.info("Loaded %s on %s", self.name, device)
 
+    def preload(self) -> None:
+        with self._lock:
+            self._load()
+            phase = np.arange(16000, dtype=np.float32) / 16000.0
+            warmup = 0.01 * np.sin(2.0 * np.pi * 220.0 * phase).astype(np.float32)
+            self.embed(warmup, 16000)
+
     def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         with self._lock:
             self._load()
@@ -236,6 +246,10 @@ class TitaNetBackend:
         self._device = device
         self._model = model
         _LOGGER.info("Loaded %s on %s", self.name, device)
+
+    def preload(self) -> None:
+        with self._lock:
+            self._load()
 
     def embed(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
         with self._lock:
