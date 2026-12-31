@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import aiohttp
 
@@ -118,14 +119,28 @@ class IdentityDispatcher:
     def _write_capture(root: Path, user: str, wav_bytes: bytes) -> Path:
         if not _SAFE_CAPTURE_USER.fullmatch(user):
             raise ValueError("capture user contains unsupported characters")
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(root, 0o700)
         user_dir = root / user
-        user_dir.mkdir(parents=True, exist_ok=True)
+        user_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(user_dir, 0o700)
         timestamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
         path = user_dir / f"{timestamp}-{uuid.uuid4().hex}.wav"
-        with path.open("xb") as output_file:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.chmod(path, 0o600)
+        with os.fdopen(fd, "wb") as output_file:
             output_file.write(wav_bytes)
             output_file.flush()
         return path
+
+    def _embed_headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "audio/wav"}
+        token_file = self.config.embed_token_file
+        if token_file is not None:
+            token = token_file.read_text(encoding="utf-8").strip()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+        return headers
 
     async def process(
         self,
@@ -134,7 +149,12 @@ class IdentityDispatcher:
         device_id: str,
         utterance_ts: float,
         capture_user: str = "",
+        on_result: Optional[Callable[[Mapping[str, Any]], None]] = None,
     ) -> None:
+        """Score one turn. `on_result` gets the scores before the webhook is tried."""
+        params = {"device_id": device_id}
+        if on_result is not None:
+            params["windows"] = "1"
         try:
             # Joining chunks and constructing a WAV can copy megabytes. Keep it
             # off the event loop that is relaying the STT transcript.
@@ -160,11 +180,12 @@ class IdentityDispatcher:
             total=self.config.identify_timeout_seconds
         )
         try:
+            headers = self._embed_headers()
             async with session.post(
                 self.config.embed_url,
-                params={"device_id": device_id},
+                params=params,
                 data=wav_bytes,
-                headers={"Content-Type": "audio/wav"},
+                headers=headers,
                 timeout=identify_timeout,
             ) as response:
                 if response.status < 200 or response.status >= 300:
@@ -186,6 +207,23 @@ class IdentityDispatcher:
         if not isinstance(user_id, str) or not isinstance(confidence, (int, float)):
             _LOGGER.warning("Embedding response is missing user_id/confidence")
             return
+        if on_result is not None:
+            vad = result.get("vad")
+            trimmed = isinstance(vad, dict) and vad.get("enabled") is True
+            on_result(
+                {
+                    "user": result.get("candidate_user_id"),
+                    "user_id": user_id,
+                    "status": result.get("status"),
+                    "score": confidence,
+                    "margin": result.get("margin"),
+                    "top2": result.get("top2"),
+                    "lowest_window": result.get("lowest_window"),
+                    "lowest_piece": result.get("lowest_piece"),
+                    "speech_ms": vad.get("speech_ms") if trimmed else None,
+                    "unscored_ms": result.get("unscored_ms"),
+                }
+            )
         stamp = {
             "device_id": device_id,
             "user_id": user_id,

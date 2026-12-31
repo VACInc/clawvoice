@@ -4,8 +4,9 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, UploadFile, Request
 from fastapi.responses import JSONResponse
+from names import fix_tars_name
 
 MODEL_ID = os.environ.get("STT_MODEL", "nvidia/parakeet-tdt-0.6b-v2")
 
@@ -63,6 +64,7 @@ def _extract_text(out) -> str:
 
 @app.post("/v1/audio/transcriptions")
 async def transcriptions(
+    http_request: Request,
     file: UploadFile = File(...),
     model_name: str = Form(default=MODEL_ID, alias="model"),
     language: Optional[str] = Form(default=None),
@@ -72,10 +74,22 @@ async def transcriptions(
     suffix = Path(file.filename or "audio.wav").suffix or ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as raw, \
          tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as conv:
-        raw.write(await file.read())
-        raw.flush()
-        _to_wav16k_mono(raw.name, conv.name)
+        data = await file.read()
+        converted = None
+        markers = http_request.headers.getlist("x-tars-audio")
+        if markers:
+            try:
+                from shim_wav import shim_upload
+                converted = shim_upload(markers, file.filename, file.content_type, model_name, data)
+                if converted is not None and Path(conv.name).write_bytes(converted) != len(converted):
+                    converted = None
+            except Exception:
+                converted = None
+        if converted is None:
+            raw.write(data)
+            raw.flush()
+            _to_wav16k_mono(raw.name, conv.name)
         out = get_model().transcribe([conv.name])
-        text = _extract_text(out).strip()
+        text = fix_tars_name(_extract_text(out).strip())
     return JSONResponse({"text": text})
 
