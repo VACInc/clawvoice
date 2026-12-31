@@ -56,9 +56,11 @@ def test_redimnet_rejects_checkpoint_without_required_mapping(tmp_path, monkeypa
     model.ReDimNetWrap = lambda **kwargs: None
     monkeypatch.setitem(sys.modules, 'redimnet', package)
     monkeypatch.setitem(sys.modules, 'redimnet.model', model)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     backend = ReDimNetBackend(tmp_path, checkpoint, '', verify_hash=False)
     with pytest.raises(RuntimeError, match='missing model_config/state_dict'):
         backend._load()
+    assert sys.path[0] == str(tmp_path)
     assert backend.loaded is False
 
 

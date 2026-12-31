@@ -60,10 +60,13 @@ class TeeConfig:
     capture_dir: Path
     shutdown_grace_seconds: float
     log_level: str
+    identity_clients: tuple[str, ...] = ()
+    embed_token_file: Optional[Path] = None
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "TeeConfig":
         env = os.environ if environ is None else environ
+        raw_embed_token = env.get("EMBED_TOKEN_FILE", "").strip()
         config = cls(
             host=env.get("TEE_HOST", "0.0.0.0"),
             port=_int(env, "TEE_PORT", 10301, minimum=1),
@@ -98,6 +101,10 @@ class TeeConfig:
                 env, "SHUTDOWN_GRACE_SECONDS", 10.0, minimum=0.1
             ),
             log_level=env.get("LOG_LEVEL", "INFO").upper(),
+            identity_clients=tuple(env.get("IDENTITY_CLIENTS", "").split()),
+            embed_token_file=(
+                Path(raw_embed_token).expanduser().resolve() if raw_embed_token else None
+            ),
         )
         if not config.device_id or len(config.device_id) > 128:
             raise ValueError("DEVICE_ID must contain 1-128 characters")
