@@ -99,12 +99,66 @@ async def ask(satellite, phrase, mic_ready):
 
 
 @pyscript_compile
+async def next_score(hass, target, mic_ready):
+    """Observe one new, ordinary satellite turn. Never start an Assist run."""
+    import asyncio
+    import time
+
+    start = time.monotonic()
+    incomplete = {"status":"incomplete"}
+    try:
+        async with asyncio.timeout(24):
+            while mic_ready():
+                turns = hass.data.get("voiceturn", {})
+                matches = [(cid, turn) for cid, turn in turns.items()
+                           if turn.satellite == target and turn.started > start
+                           and not cid.startswith("voicetest-")]
+                if len(matches) > 1:
+                    return incomplete
+                if not matches:
+                    await asyncio.sleep(.05)
+                    continue
+                cid, turn = matches[0]
+                while turn.heard_at is None and not turn.voice.done():
+                    if not mic_ready() or turns.get(cid) is not turn:
+                        return incomplete
+                    await asyncio.sleep(.02)
+                if turn.heard_at is None:
+                    return incomplete
+                # Share the gate's budget. asyncio.wait never cancels the
+                # result needed by the actual conversation on a timeout.
+                left = .25 - (time.monotonic() - turn.heard_at)
+                if left <= 0:
+                    return incomplete
+                await asyncio.wait({turn.voice}, timeout=left)
+                if (not mic_ready() or hass.data.get("voiceturn", {}).get(cid) is not turn
+                        or not turn.voice.done() or turn.voice.cancelled() or turn.voice.exception()):
+                    return incomplete
+                voice = turn.voice.result()
+                if not isinstance(voice, dict):
+                    return incomplete
+                numbers = ("score", "margin", "lowest_window", "lowest_piece", "speech_ms", "unscored_ms")
+                scores = {key:voice[key] for key in numbers if type(voice.get(key)) in (int,float)}
+                pair = voice.get("top2")
+                if (not isinstance(voice.get("user"),str) or not isinstance(pair,list) or len(pair) != 2
+                        or not all(isinstance(row,dict) and isinstance(row.get("user_id"),str)
+                                   and type(row.get("score")) in (int,float) for row in pair)):
+                    return incomplete
+                scores["user"] = voice["user"]
+                scores["top2"] = [{"user_id":row["user_id"], "score":row["score"]} for row in pair]
+                return {"status":"scored", "satellite":target, "scores":scores}
+            return incomplete
+    except TimeoutError:
+        return {"status":"timeout"}
+
+
+@pyscript_compile
 def install():
     from homeassistant.core import SupportsResponse
 
     hass = Function.hass
 
-    async def prompt(call):
+    async def prompt(call, watching=False):
         uid = call.context.user_id
         user = await hass.auth.async_get_user(uid) if uid else None
         owner = hass.states.get("person.owner")
@@ -113,8 +167,13 @@ def install():
             return {"status":"denied"}
         data = call.data
         target, index = data.get("satellite"), data.get("prompt")
-        if (set(data) != {"satellite", "prompt", "capture"} or target not in SATELLITES
-                or type(index) is not int or not 0 <= index < len(PHRASES)):
+        if target not in SATELLITES:
+            return {"status":"invalid"}
+        if watching:
+            if set(data) != {"satellite"}:
+                return {"status":"invalid"}
+        elif (set(data) != {"satellite", "prompt", "capture"}
+              or type(index) is not int or not 0 <= index < len(PHRASES)):
             return {"status":"invalid"}
         if "voiceenroll_active" in hass.data:
             return {"status":"busy"}
@@ -137,16 +196,23 @@ def install():
         if (sat.state != "idle" or sat._is_announcing or sat._ask_question_future is not None
                 or (sat._pipeline_task is not None and not sat._pipeline_task.done())):
             return {"status":"busy"}
-        if data["capture"] is not True:
+        if not watching and data["capture"] is not True:
             return {"status":"ready", "satellite":target, "phrase":PHRASES[index]}
         hass.data["voiceenroll_active"] = target
         try:
+            if watching:
+                return await next_score(hass, target, mic_ready)
             return await ask(sat, PHRASES[index], mic_ready)
         except Exception:
             return {"status":"retry"}
         finally:
             hass.data.pop("voiceenroll_active", None)
 
+    async def watch(call):
+        return await prompt(call, watching=True)
+
+    if not hass.services.has_service("voiceenroll", "watch"):
+        hass.services.async_register("voiceenroll", "watch", watch, supports_response=SupportsResponse.ONLY)
     if not hass.services.has_service("voiceenroll", "prompt"):
         hass.services.async_register("voiceenroll", "prompt", prompt, supports_response=SupportsResponse.ONLY)
 
@@ -158,6 +224,7 @@ def start():
 
 @pyscript_compile
 def uninstall():
+    Function.hass.services.async_remove("voiceenroll", "watch")
     Function.hass.services.async_remove("voiceenroll", "prompt")
 
 

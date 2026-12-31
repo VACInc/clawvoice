@@ -91,6 +91,113 @@ class Room(unittest.IsolatedAsyncioTestCase):
         data.update(overrides)
         return await self.handler(NS(context=NS(user_id=uid), data=data))
 
+    async def watch(self, uid="owner", **extra):
+        handlers = {call.args[1]:call.args[2] for call in self.hass.services.async_register.call_args_list}
+        self.assertIn("watch", handlers)
+        return await handlers["watch"](NS(context=NS(user_id=uid), data={"satellite":TARGET, **extra}))
+
+    def turn(self, cid="real", target=TARGET, age=0, pending=False):
+        import time
+        now = time.monotonic() - age
+        turn = NS(satellite=target, started=now, heard_at=now, heard="private", used=False,
+                  voice=asyncio.get_running_loop().create_future())
+        if not pending:
+            turn.voice.set_result(dict(user="person",score=.78,margin=.31,lowest_window=.61,
+                lowest_piece=.52,speech_ms=2000,unscored_ms=0, text="private",
+                top2=[dict(user_id="person",score=.78,extra="private"),dict(user_id="other",score=.47)]))
+        self.hass.data.setdefault("voiceturn",{})[cid] = turn
+        return turn
+
+    async def test_watch_only_next_real_score_on_requested_device(self):
+        previous = self.turn()
+        task = asyncio.create_task(self.watch())
+        await asyncio.sleep(0)
+        self.turn("voicetest-synthetic")
+        self.turn("another", "assist_satellite.other")
+        await asyncio.sleep(.12)
+        self.assertFalse(task.done())
+        current = self.turn()
+        reply = await asyncio.wait_for(task,1)
+        self.assertEqual(reply["status"],"scored")
+        self.assertEqual(reply["satellite"],TARGET)
+        self.assertEqual(reply["scores"], dict(user="person",score=.78,margin=.31,lowest_window=.61,
+            lowest_piece=.52,speech_ms=2000,unscored_ms=0,
+            top2=[dict(user_id="person",score=.78),dict(user_id="other",score=.47)]))
+        self.assertNotIn("private",str(reply))
+        self.assertFalse(previous.used or current.used)
+        self.assertFalse(self.device.calls)
+        self.clean()
+
+    async def test_watch_checks_account_mute_scope_and_overlapping_guides(self):
+        for uid in (None,"someone"):
+            self.assertEqual((await self.watch(uid))["status"],"denied")
+        self.user.is_admin = False
+        self.assertEqual((await self.watch())["status"],"denied")
+        self.user.is_admin = True
+        for bad in [dict(capture=True), dict(satellite="other"),dict(context="other")]:
+            self.assertEqual((await self.watch(**bad))["status"],"invalid")
+        self.mute.state = "on"
+        self.assertEqual((await self.watch())["status"],"muted")
+        self.mute.state = "off"
+        task = asyncio.create_task(self.watch())
+        await asyncio.sleep(0)
+        self.assertEqual((await self.request())["status"],"busy")
+        self.assertEqual((await self.watch())["status"],"busy")
+        self.mute.state = "on"
+        self.turn()
+        self.assertNotIn("scores", await asyncio.wait_for(task,1))
+        self.assertFalse(self.device.calls)
+        self.clean()
+
+    async def test_watch_does_not_cancel_or_accept_a_late_score(self):
+        task = asyncio.create_task(self.watch())
+        await asyncio.sleep(0)
+        turn = self.turn(pending=True)
+        self.assertEqual((await asyncio.wait_for(task,1))["status"],"incomplete")
+        self.assertFalse(turn.voice.done())
+        self.clean()
+
+    async def test_watch_incomplete_voice_measurements_and_unavailable_stream(self):
+        for sample in (None, {}, {"user":"alice", "top2":[]},
+                       {"user":"alice","top2":[{"user_id":"alice","score":.91},None]}):
+            task = asyncio.create_task(self.watch())
+            await asyncio.sleep(0)
+            turn = self.turn(pending=True)
+            turn.voice.set_result(sample)
+            self.assertEqual((await asyncio.wait_for(task,1))["status"], "incomplete")
+            self.clean()
+
+    async def test_watch_waits_for_transcription_and_does_not_claim_the_turn(self):
+        task = asyncio.create_task(self.watch())
+        await asyncio.sleep(0)
+        turn = self.turn(pending=True)
+        turn.heard_at = None
+        await asyncio.sleep(.08)
+        self.assertFalse(task.done())
+        import time
+        turn.heard_at = time.monotonic()
+        turn.voice.set_result(self.turn("voicetest-other").voice.result())
+        self.assertEqual((await asyncio.wait_for(task,1))["status"], "scored")
+        self.assertFalse(turn.used)
+        self.assertFalse(self.device.calls)
+        self.clean()
+
+    async def test_watch_replacement_and_cancellation_leave_ordinary_voice_alone(self):
+        task = asyncio.create_task(self.watch())
+        await asyncio.sleep(0)
+        first = self.turn(pending=True)
+        await asyncio.sleep(.08)
+        second = self.turn()
+        first.voice.set_result(second.voice.result())
+        self.assertEqual((await asyncio.wait_for(task,1))["status"],"incomplete")
+        self.clean()
+        task = asyncio.create_task(self.watch())
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.clean()
+
     def clean(self):
         self.assertNotIn("async_accept_pipeline_from_satellite", vars(self.device))
         self.assertNotIn("voiceenroll_active", self.hass.data)
