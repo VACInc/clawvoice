@@ -8,11 +8,11 @@ version = "1.0.0"
 description = "ReDimNet speaker identification service and frame-accurate Wyoming STT tee"
 requires-python = ">=3.10"
 dependencies = [
-  "aiohttp==3.14.4",
+  "aiohttp==3.14.5",
   "numpy==2.2.6",
-  "torch==2.10.0",
-  "torchaudio==2.10.0",
-  "wyoming==1.10.0",
+  "torch==2.16.0",
+  "torchaudio==2.11.1",
+  "wyoming==1.12.0",
 ]
 
 [project.scripts]

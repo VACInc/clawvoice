@@ -1,0 +1,58 @@
+{
+ "schema_version": 1,
+ "name": "tars-voice",
+ "service": {
+  "concurrency": 1,
+  "freeze_after_warmup": true,
+  "cfg_scales": [
+   1.0
+  ]
+ },
+ "stages": {
+  "text_encoder": {
+   "graphs": [
+    {
+     "batch_size": 1,
+     "token_length": 32
+    }
+   ]
+  },
+  "backbone_prefill": {
+   "graphs": [
+    {
+     "branch_batch_size": 1,
+     "sequence_length": 32
+    }
+   ]
+  },
+  "backbone_decode": {
+   "graphs": [
+    {
+     "branch_batch_size": 1
+    }
+   ]
+  },
+  "depth_decoder": {
+   "graphs": [
+    {
+     "batch_size": 1
+    }
+   ]
+  },
+  "codec": {
+   "graphs": [
+    {
+     "num_lanes": 1,
+     "chunk_frames": 1
+    }
+   ]
+  }
+ },
+ "warmup_request": {
+  "template": "tts_plain",
+  "text": "The cat sat on the mat.",
+  "instruction": "Speak naturally and clearly.",
+  "speaker": "S0",
+  "seed": 42
+ }
+}

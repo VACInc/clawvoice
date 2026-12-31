@@ -28,11 +28,9 @@ sudo install -d -o speaker-id -g speaker-id /opt/speaker-id /opt/speaker-id/data
 sudo cp -a . /opt/speaker-id/
 sudo -u speaker-id python3 -m venv /opt/speaker-id/.venv
 
-# Pick the official wheel index matching the installed NVIDIA driver. CUDA 12.8 example:
-sudo -u speaker-id /opt/speaker-id/.venv/bin/pip install \
-  torch==2.10.0 torchaudio==2.10.0 \
-  --index-url https://download.pytorch.org/whl/cu128
-sudo -u speaker-id /opt/speaker-id/.venv/bin/pip install -r /opt/speaker-id/requirements.txt
+# torch 2.16 from PyPI is the CUDA 13.2 build. For an older NVIDIA driver take torch and torchaudio
+# from the matching index of https://download.pytorch.org/whl/ first.
+sudo -u speaker-id /opt/speaker-id/.venv/bin/pip install -r /opt/speaker-id/requirements.txt -r /opt/speaker-id/requirements-vad.txt
 
 sudo -u speaker-id /opt/speaker-id/.venv/bin/python /opt/speaker-id/fetch_models.py \
   --model-dir /opt/speaker-id/models
@@ -61,7 +59,7 @@ Point the Home Assistant STT Wyoming endpoint at `HOST:TEE_PORT`. The proxy cont
 Both WAV (mono or multichannel PCM16) and raw little-endian PCM16 are accepted. Raw requests use `sample_rate` and `channels` query parameters, defaulting to `RAW_SAMPLE_RATE`/`RAW_CHANNELS`.
 
 ```sh
-curl --data-binary @sample.wav 'http://127.0.0.1:8099/enroll?user=alice'
+curl --data-binary @sample.wav 'http://127.0.0.1:8099/enroll?user=owner'
 curl --data-binary @sample.wav 'http://127.0.0.1:8099/identify?device_id=kitchen'
 curl http://127.0.0.1:8099/enrolled
 ```
@@ -76,7 +74,7 @@ Enrollment appends normalized sample embeddings. Identification compares against
 
 | Variable | Default | Purpose |
 |---|---:|---|
-| `SPEAKER_HOST` | `0.0.0.0` | HTTP bind address |
+| `SPEAKER_HOST` | `127.0.0.1` | HTTP bind address |
 | `SPEAKER_PORT` | `8099` | HTTP port |
 | `MODEL_DIR` | `models` | Base model directory |
 | `ENROLLMENT_DIR` | `data/enrollments` | NPY/JSON embedding files |
@@ -88,7 +86,7 @@ Enrollment appends normalized sample embeddings. Identification compares against
 | `LOW_THRESHOLD` | `0.55` | Below this is unknown |
 | `HIGH_THRESHOLD` | `0.72` | At/above this accepts the best enrollment |
 | `SHADOW` | `1` | Mark results `enforced: false` |
-| `ALLOWED_ENROLL_USERS` | `alice` | Comma-separated enrollment allowlist |
+| `ALLOWED_ENROLL_USERS` | `owner` | Comma-separated enrollment allowlist |
 | `TITANET_ENABLED` | `0` | Enable optional TitaNet-L report-only scoring |
 | `TITANET_CHECKPOINT` | pinned file under `MODEL_DIR` | Local `.nemo` checkpoint |
 | `TITANET_CHECKPOINT_SHA256` | pinned hash | Expected TitaNet hash |
@@ -127,11 +125,11 @@ Enrollment appends normalized sample embeddings. Identification compares against
 | `SHUTDOWN_GRACE_SECONDS` | `10` | Background dispatch shutdown grace |
 | `LOG_LEVEL` | `INFO` | Python log level |
 
-The tee also recognizes `capture`, `device_id`, `satellite_id`, or `site_id` string fields in a Wyoming event or its `context`. Setting `capture: alice` for a turn is the protocol equivalent of capture mode without changing the STT frame stream.
+The tee also recognizes `capture`, `device_id`, `satellite_id`, or `site_id` string fields in a Wyoming event or its `context`. Setting `capture: owner` for a turn is the protocol equivalent of capture mode without changing the STT frame stream.
 
 ## Enrollment and tuning
 
-Capture 5–10 varied Alice utterances (distance, room, volume), then enroll every WAV. Keep `SHADOW=1` while collecting same-speaker and guest scores. Tune from observed distributions:
+Capture 5–10 varied Owner utterances (distance, room, volume), then enroll every WAV. Keep `SHADOW=1` while collecting same-speaker and guest scores. Tune from observed distributions:
 
 - Raise `HIGH_THRESHOLD` to reduce false accepts; this is the safety-first adjustment.
 - Set `LOW_THRESHOLD` below high to create a useful uncertain review band.
