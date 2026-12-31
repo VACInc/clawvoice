@@ -100,3 +100,44 @@ def test_redimnet_tuple_output_uses_final_embedding(tmp_path):
     backend._torch = types.SimpleNamespace(from_numpy=Tensor, inference_mode=nullcontext)
     backend._model = lambda waveform: (Tensor([1, 0]), Tensor([0, 1]))
     np.testing.assert_array_equal(backend.embed(np.zeros(16), 16000), [0, 1])
+
+
+def test_cuda_windows_keep_order_bound_batches_and_leave_cpu_serial(tmp_path):
+    batches = []
+    class Tensor:
+        def __init__(self,array): self.values = array
+        def to(self,device): return self
+        def detach(self): return self
+        def float(self): return self
+        def cpu(self): return self
+        def numpy(self): return self.values
+    def predict(tensor):
+        batches.append(tensor.values.shape)
+        return (None,Tensor(tensor.values[:,:2]))
+    backend = ReDimNetBackend(tmp_path,tmp_path / "unused","")
+    backend._load = lambda: None
+    backend._torch = types.SimpleNamespace(from_numpy=Tensor,inference_mode=nullcontext,
+        float16=None,autocast=lambda **kw:nullcontext())
+    backend._model = predict
+    parts = [np.array([i,1,0],dtype=np.float32) for i in range(17)]
+    backend._device = 'cuda:0'
+    rows = backend.embed_windows(parts,16000)
+    assert batches == [(8,3),(8,3),(1,3)]
+    expected = [p[:2]/np.linalg.norm(p[:2]) for p in parts]
+    np.testing.assert_allclose(rows,expected,atol=1e-6)
+    singles = []
+    backend.embed = lambda part, rate: singles.append(rate) or part
+    backend._device = 'cpu'
+    backend.embed_windows(parts,16000)
+    backend._device = 'cuda'
+    backend.embed_windows(parts,8000)
+    assert singles == [16000]*17+[8000]*17
+
+
+def test_titanet_rejects_a_mismatched_checkpoint_before_loading(tmp_path):
+    checkpoint = tmp_path / "fixture"
+    checkpoint.write_bytes(b"fixture")
+    backend = TitaNetBackend(checkpoint, "0" * 64, verify_hash=True)
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        backend._load()
+    assert not backend.loaded

@@ -140,16 +140,17 @@ class SpeakerEngine:
         if not np.isfinite(audio.samples).all():
             raise ValueError("audio contains non-finite samples")
 
-    def _lowest(self, parts, sample_rate: int, user: str) -> Optional[float]:
+    def _lowest(self, parts, sample_rate: int, user: str, *, windows=False) -> Optional[float]:
         """Lowest score for `user` over parts of a turn; a second voice in it lowers it."""
         centroid = normalize(self.store.centroids(self.primary.store_key)[user])
-        return min(
-            (
-                float(np.dot(normalize(self.primary.embed(part, sample_rate)), centroid))
-                for part in parts
-            ),
-            default=None,
-        )
+        batch = getattr(self.primary, "embed_windows", None)
+        if windows and batch is not None:
+            vectors = batch(parts, sample_rate)
+            if len(vectors) != len(parts):
+                raise ValueError("unexpected speaker window count")
+        else:
+            vectors = (self.primary.embed(part, sample_rate) for part in parts)
+        return min((float(np.dot(normalize(row), centroid)) for row in vectors), default=None)
 
     @staticmethod
     def _windows(audio: DecodedAudio):
@@ -179,7 +180,7 @@ class SpeakerEngine:
         if windows and decision.candidate_user_id is not None:
             user = decision.candidate_user_id
             result["lowest_window"] = self._lowest(
-                self._windows(audio), audio.sample_rate, user
+                self._windows(audio), audio.sample_rate, user, windows=True
             )
             # Someone who adds two words is too short to fill a window.
             result["lowest_piece"] = self._lowest(pieces, audio.sample_rate, user)

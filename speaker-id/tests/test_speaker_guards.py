@@ -674,3 +674,25 @@ def test_decision_is_immutable_and_empty_enrollment_matrices_are_invalid(tmp_pat
         np.save(path, np.zeros(shape))
         with pytest.raises(ValueError, match="invalid embedding matrix"):
             store.add("primary", "alice", np.ones(2))
+
+
+def test_window_batch_keeps_every_window_and_the_short_second_speaker():
+    backend = _Backend(vectors=[[1,0],[1,0],[0,1]])
+    batches = []
+    def embed_windows(parts, rate):
+        batches.append((len(parts), rate))
+        return [np.array([1,0])] * (len(parts)-1) + [np.array([0,1])]
+    backend.embed_windows = embed_windows
+    engine = _engine(primary=backend)
+    engine.store.add(backend.store_key, "owner", np.array([1,0]))
+    turn = _audio(16000 * 9, 16000)
+    engine.trimmer = SimpleNamespace(trim=lambda audio: audio,
+        split=lambda audio: ([turn.samples[:-3200], turn.samples[-3200:]], 10))
+    scores = engine.identify(turn, "room", windows=True)
+    assert batches == [(14,16000)]
+    assert scores["lowest_window"] == scores["lowest_piece"] == 0
+    assert scores["unscored_ms"] == 10
+    backend.embed_windows = lambda parts, rate: [np.array([1,0])]
+    backend._vectors[:] = [[1,0]] * 4
+    with pytest.raises(ValueError,match="window count"):
+        engine.identify(turn,"room",windows=True)
