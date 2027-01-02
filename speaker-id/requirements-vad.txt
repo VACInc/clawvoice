@@ -1,3 +1,7 @@
-silero-vad==6.2.3
+silero-vad==6.3
 packaging==26.3
-# Uses existing torch==2.10.0; no audio I/O extras.
+onnxruntime==1.32.0
+flatbuffers==26.12.11
+protobuf==7.37.1
+# Uses existing torch==2.16.0; no audio I/O extras.
+# The model stays silero_vad v6.2.3 (.jit, and .onnx for PyTorch 2.16+): the v6.3 model cuts speech differently.

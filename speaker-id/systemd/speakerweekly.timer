@@ -1,0 +1,8 @@
+[Unit]
+Description=Saturday speaker shadow review
+[Timer]
+OnCalendar=Sat *-*-* 10:00:00 America/New_York
+Persistent=true
+Unit=speakerweekly.service
+[Install]
+WantedBy=timers.target
